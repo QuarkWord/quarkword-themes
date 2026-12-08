@@ -1,0 +1,73 @@
+# QuarkWord Themes
+
+The GPL-licensed artifacts of [QuarkWord](https://github.com/QuarkWord/quarkword): the WordPress data its
+applications use at run time, and later its themes. QuarkWord's own modules are Apache-2.0 and never carry WordPress
+files; whatever WordPress ships that an application needs comes from here.
+
+Licensed under the GNU General Public License, version 2 or later (`LICENSE`), because the artifacts redistribute
+WordPress files. See `NOTICE` for what each artifact carries, where its corresponding source is and the one
+Apache-2.0 file of this repository.
+
+Status: experimental.
+
+## quarkword-wp-core-assets
+
+A jar of WordPress 7.1.3's core block data, extracted at build time from the SHA-256 pinned release archive. Under
+`org/quarkword/wpcoreassets/7.1.3/` it holds:
+
+- `wp-includes/blocks/<name>/block.json`: the `block.json` of every core block (115), unchanged;
+- `wp-includes/images/icon-library/<file>.svg`: every icon of WordPress's icon library (88), unchanged;
+- `data/icons.json`: the icon library manifest as JSON (name → label and file), in manifest order;
+- `data/social-services.json`: the social link services (name and SVG icon), in WordPress's order;
+- `data/playlist-templates.html`: the playlist templates WordPress prints, for en_US;
+- `data/style-handles.json`: the style handles WordPress registers for the core blocks, with their stylesheet paths;
+- `index.txt`: every other file of the tree, one path per line, sorted.
+
+The files under `wp-includes/` sit at the paths WordPress gives them, so the tree can later serve `/wp-includes/**`
+as it is. Later releases add the core blocks' CSS, `theme.json` and their script modules.
+
+### Using it
+
+QuarkWord's core blocks extension reads the tree from the class path: with this jar, the application registers
+WordPress's core block types; without it, the application still starts and core blocks render as WordPress renders a
+block whose type is not registered. Add the jar beside the QuarkWord modules:
+
+```xml
+<dependency>
+  <groupId>org.quarkword</groupId>
+  <artifactId>quarkword-wp-core-assets</artifactId>
+  <version>0.1.0-SNAPSHOT</version>
+</dependency>
+```
+
+The jar holds data only, no classes. It is not on Maven Central yet: install it from this repository with
+`mvn install` (see `CONTRIBUTING.md`). An application that ships it is distributing GPL files and must meet the GPL's
+terms for them; `META-INF/LICENSE` and `META-INF/NOTICE` travel in the jar.
+
+### How it is built
+
+No WordPress file is committed here. The build downloads `wordpress-7.1.3.zip` and checks its SHA-256 (the parent
+POM's `wordpress.sha256`). Then `CoreAssetExtraction.java` (under `wp-core-assets/src/build/`), a single source file
+that uses the JDK only, reads the archive, checks its SHA-256 again and writes the tree. The extractor's readers of WordPress's three
+PHP data files accept only their literal grammar and stop the build on anything else. The extractor writes nothing
+unless the SHA-256 of every file it produced equals the line of `wp-core-assets/wp-core-assets-7.1.3.sha256`, and the
+tests check the class path and the packaged jar against the same file.
+
+The extractor and the sums file are byte-identical copies of those of the QuarkWord repository's
+`testing/wp-core-blocks` module, whose tests compare the converted data with what WordPress itself returns. Change
+them there first and copy them here unchanged. The extractor keeps that repository's package line, and so the
+folders of its package, and its Apache-2.0 licence (see `NOTICE`).
+
+## Building
+
+JDK 21 or newer and Maven 3.9 or newer:
+
+```bash
+mvn install
+```
+
+The first build downloads the pinned WordPress zip into `~/.m2/repository/.cache/quarkword-themes`.
+
+## Licence
+
+GNU General Public License, version 2 or later. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).

@@ -1,0 +1,900 @@
+package org.quarkword.testing.wpcoreblocks.build;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
+/**
+ * Extracts the WordPress core block data that QuarkWord's tests and the GPL data jar need from the pinned WordPress
+ * release archive, and checks the result against a file of expected SHA-256 sums. One self-contained source file that
+ * uses the JDK only, so that it also runs as {@code java CoreAssetExtraction.java ...} without a build.
+ *
+ * <p>The output tree, under {@code org/quarkword/wpcoreassets/<version>/} of the output directory:
+ *
+ * <ul>
+ *   <li>{@code wp-includes/blocks/<name>/block.json}: every core {@code block.json}, unchanged;
+ *   <li>{@code wp-includes/images/icon-library/<file>.svg}: every icon of the icon library, unchanged;
+ *   <li>{@code data/icons.json}: the icon library manifest as JSON, in manifest order, a translated label given as its
+ *       untranslated text;
+ *   <li>{@code data/social-services.json}: the social link services ({@code name}, {@code icon}) in source order;
+ *   <li>{@code data/playlist-templates.html}: the output of WordPress's playlist templates function for en_US;
+ *   <li>{@code data/style-handles.json}: the style handles WordPress registers for the core blocks ({@code blocks}:
+ *       {@code handle}, {@code block}, {@code kind} {@code style|editor|theme}, {@code path} or null when WordPress
+ *       registers the handle without a stylesheet) and the six shared block style handles ({@code shared}, kind
+ *       {@code shared}). WordPress registers the {@code theme} handles only when core block assets load separately at
+ *       {@code init}, which a block theme does and a classic theme does not; the active theme's support declarations
+ *       play no part. Paths are the minified
+ *       stylesheets WordPress registers when scripts are not debugged, relative to the site root;
+ *       {@code wp-block-library} is the stylesheet registered when core block assets load separately;
+ *   <li>{@code index.txt}: every other output path, one per line, sorted. It is written last and is not in the sums
+ *       file.
+ * </ul>
+ *
+ * <p>The archive's SHA-256 is checked before anything else. Only entries under {@code wordpress/wp-includes/} are
+ * read; an absolute or {@code ..} entry name, more than {@value #MAX_ENTRIES} entries or more than 512 MB read fail.
+ * The three PHP data sources are read by a fail-closed reader of their literal grammar: from a fixed anchor, only
+ * single-quoted strings, {@code array(...)} with {@code =>}, {@code _x('text', 'context')}, comments and white space (for the social
+ * services, the array's statement and then exactly the services filter call),
+ * and for the playlist templates the inline text between {@code ?>} and {@code <?php} (without the one newline that
+ * directly follows {@code ?>}, as PHP drops it) and {@code printf(_x('format', 'context'), 'argument')}. Anything else
+ * stops the extraction with the file and the offset. Nothing is written unless every sum matches; the tree is built
+ * beside its final place and moved there whole.
+ *
+ * <p>Command line: {@code [--write-sums] <zip> <sha256> <sums> <outDir>}. With {@code --write-sums} the sums file is
+ * written from this run instead of checked (the bootstrap of a new release).
+ */
+public final class CoreAssetExtraction {
+
+    /** The WordPress release this extractor reads. */
+    public static final String VERSION = "7.1.3";
+
+    /** The output tree's root, relative to the output directory. */
+    public static final String ROOT = "org/quarkword/wpcoreassets/" + VERSION;
+
+    /** The index file, relative to {@link #ROOT}. */
+    public static final String INDEX = "index.txt";
+
+    static final String SOURCE = "wordpress/wp-includes/";
+    static final int MAX_ENTRIES = 20_000;
+    static final long MAX_BYTES = 512L * 1024 * 1024;
+
+    /** The deepest array nesting the PHP reader accepts. */
+    static final int MAX_DEPTH = 16;
+
+    static final String MANIFEST = "assets/icon-library-manifest.php";
+    static final String SOCIAL = "blocks/social-link.php";
+    static final String MEDIA = "media.php";
+
+    static final String SOCIAL_ANCHOR = "function block_core_social_link_services(";
+    static final String SOCIAL_ARRAY = "$services_data = array(";
+    static final String SOCIAL_FILTER = "block_core_social_link_get_services";
+    static final String PLAYLIST_ANCHOR = "function wp_underscore_playlist_templates() {";
+
+    /** The per-block style kinds, in output order, and the stylesheet file of each. */
+    static final List<String> KINDS = List.of("style", "editor", "theme");
+
+    /** The shared block style handles and their stylesheets, in output order. */
+    static final List<List<String>> SHARED = List.of(
+            List.of("wp-block-library", "css/dist/block-library/common.min.css"),
+            List.of("wp-block-library-theme", "css/dist/block-library/theme.min.css"),
+            List.of("wp-block-editor", "css/dist/block-editor/style.min.css"),
+            List.of("wp-block-editor-content", "css/dist/block-editor/content.min.css"),
+            List.of("wp-block-directory", "css/dist/block-directory/style.min.css"),
+            List.of("wp-block-template-skip-link", "css/wp-block-template-skip-link.min.css"));
+
+    private CoreAssetExtraction() {}
+
+    /** Runs the command line; prints the failure and exits with 1 when the extraction fails. */
+    public static void main(String[] args) {
+        try {
+            run(args);
+        } catch (IOException | IllegalArgumentException e) {
+            System.err.println("CoreAssetExtraction: " + e.getMessage());
+            System.exit(1);
+        }
+    }
+
+    static void run(String[] args) throws IOException {
+        boolean writeSums = args.length > 0 && args[0].equals("--write-sums");
+        int first = writeSums ? 1 : 0;
+        if (args.length - first != 4) {
+            throw new IllegalArgumentException("usage: [--write-sums] <zip> <sha256> <sums> <outDir>");
+        }
+        Path zip = Path.of(args[first]);
+        String sha256 = args[first + 1];
+        Path sums = Path.of(args[first + 2]);
+        Path outDir = Path.of(args[first + 3]);
+        if (writeSums) {
+            writeSums(zip, sha256, sums, outDir);
+        } else {
+            extract(zip, sha256, sums, outDir);
+        }
+    }
+
+    /**
+     * Extracts the data of {@code zip}, whose SHA-256 must be {@code sha256}, into {@code outDir} when the sums of the
+     * output equal {@code expectedSums}; otherwise writes nothing and fails.
+     */
+    public static void extract(Path zip, String sha256, Path expectedSums, Path outDir) throws IOException {
+        Map<String, String> expected = parseSums(expectedSums);
+        Map<String, byte[]> outputs = build(zip, sha256);
+        Map<String, String> actual = sums(outputs);
+        if (!actual.equals(expected)) {
+            throw new IOException(difference(expected, actual, expectedSums));
+        }
+        write(outputs, outDir);
+    }
+
+    /** Extracts as {@link #extract} does, but writes {@code sumsFile} from this run instead of checking it. */
+    public static void writeSums(Path zip, String sha256, Path sumsFile, Path outDir) throws IOException {
+        Map<String, byte[]> outputs = build(zip, sha256);
+        write(outputs, outDir);
+        StringBuilder text = new StringBuilder();
+        text.append("# SHA-256 of every file CoreAssetExtraction writes for WordPress ")
+                .append(VERSION)
+                .append(", except ")
+                .append(INDEX)
+                .append('\n');
+        sums(outputs)
+                .forEach((path, sum) ->
+                        text.append(sum).append("  ").append(path).append('\n'));
+        Files.writeString(sumsFile, text, StandardCharsets.US_ASCII);
+    }
+
+    // ---- reading the archive --------------------------------------------------------------------------------------
+
+    static Map<String, byte[]> build(Path zip, String sha256) throws IOException {
+        if (sha256 == null || sha256.length() != 64 || !lowerHex(sha256)) {
+            throw new IOException("the expected SHA-256 must be 64 lower-case hex digits");
+        }
+        String actual = sha256(zip);
+        if (!actual.equals(sha256)) {
+            throw new IOException("SHA-256 mismatch for " + zip + ": expected " + sha256 + ", got " + actual);
+        }
+        Map<String, byte[]> sources = new TreeMap<>();
+        Set<String> present = new HashSet<>();
+        read(zip, sources, present);
+        return outputs(sources, present);
+    }
+
+    private static void read(Path zip, Map<String, byte[]> sources, Set<String> present) throws IOException {
+        int entries = 0;
+        long bytes = 0;
+        byte[] buffer = new byte[64 * 1024];
+        try (ZipInputStream in = new ZipInputStream(Files.newInputStream(zip))) {
+            for (ZipEntry entry = in.getNextEntry(); entry != null; entry = in.getNextEntry()) {
+                if (++entries > MAX_ENTRIES) {
+                    throw new IOException("the archive " + zip + " holds more than " + MAX_ENTRIES + " entries");
+                }
+                String name = entry.getName();
+                checkName(zip, name);
+                if (!name.startsWith(SOURCE) || entry.isDirectory()) {
+                    continue;
+                }
+                String relative = name.substring(SOURCE.length());
+                if (!present.add(relative)) {
+                    throw new IOException("the archive " + zip + " holds " + name + " twice");
+                }
+                boolean wanted = wanted(relative);
+                ByteArrayOutputStream content = wanted ? new ByteArrayOutputStream() : null;
+                for (int n = in.read(buffer); n >= 0; n = in.read(buffer)) {
+                    bytes += n;
+                    if (bytes > MAX_BYTES) {
+                        throw new IOException(
+                                "the archive " + zip + " holds more than " + MAX_BYTES + " bytes under " + SOURCE);
+                    }
+                    if (content != null) {
+                        content.write(buffer, 0, n);
+                    }
+                }
+                if (content != null) {
+                    sources.put(relative, content.toByteArray());
+                }
+            }
+        }
+    }
+
+    private static void checkName(Path zip, String name) throws IOException {
+        boolean bad = name.isEmpty()
+                || name.startsWith("/")
+                || name.indexOf('\\') >= 0
+                || name.indexOf('\0') >= 0
+                || (name.length() > 1 && name.charAt(1) == ':');
+        for (String segment : name.split("/", -1)) {
+            if (segment.equals("..") || segment.equals(".")) {
+                bad = true;
+            }
+        }
+        if (bad) {
+            throw new IOException("the archive " + zip + " holds the unsafe entry name " + name);
+        }
+    }
+
+    private static boolean wanted(String relative) {
+        return blockDir(relative) != null
+                || iconFile(relative) != null
+                || relative.equals(MANIFEST)
+                || relative.equals(SOCIAL)
+                || relative.equals(MEDIA);
+    }
+
+    /** The block directory of {@code blocks/<name>/block.json}, else null. */
+    private static String blockDir(String relative) {
+        String prefix = "blocks/";
+        String suffix = "/block.json";
+        if (!relative.startsWith(prefix) || !relative.endsWith(suffix)) {
+            return null;
+        }
+        String dir = relative.substring(prefix.length(), relative.length() - suffix.length());
+        return dir.isEmpty() || dir.indexOf('/') >= 0 ? null : dir;
+    }
+
+    /** The file name of {@code images/icon-library/<file>.svg}, else null. */
+    private static String iconFile(String relative) {
+        String prefix = "images/icon-library/";
+        if (!relative.startsWith(prefix) || !relative.endsWith(".svg")) {
+            return null;
+        }
+        String file = relative.substring(prefix.length());
+        return file.indexOf('/') >= 0 ? null : file;
+    }
+
+    // ---- building the outputs -------------------------------------------------------------------------------------
+
+    private static Map<String, byte[]> outputs(Map<String, byte[]> sources, Set<String> present) throws IOException {
+        Map<String, byte[]> outputs = new TreeMap<>();
+        List<String> blocks = new ArrayList<>();
+        for (Map.Entry<String, byte[]> source : sources.entrySet()) {
+            String relative = source.getKey();
+            String dir = blockDir(relative);
+            String icon = iconFile(relative);
+            if (dir != null) {
+                requirePlainName(relative, dir);
+                blocks.add(dir);
+            } else if (icon != null) {
+                requirePlainName(relative, icon.substring(0, icon.length() - ".svg".length()));
+            } else {
+                continue;
+            }
+            outputs.put("wp-includes/" + relative, source.getValue());
+        }
+        if (blocks.isEmpty()) {
+            throw new IOException("the archive holds no " + SOURCE + "blocks/<name>/block.json");
+        }
+        outputs.put("data/icons.json", utf8(Json.write(Php.iconManifest(SOURCE + MANIFEST, text(sources, MANIFEST)))));
+        outputs.put(
+                "data/social-services.json",
+                utf8(Json.write(Php.socialServices(SOURCE + SOCIAL, text(sources, SOCIAL)))));
+        outputs.put("data/playlist-templates.html", utf8(Php.playlistTemplates(SOURCE + MEDIA, text(sources, MEDIA))));
+        outputs.put("data/style-handles.json", utf8(Json.write(styleHandles(blocks, present))));
+        return outputs;
+    }
+
+    private static void requirePlainName(String relative, String name) throws IOException {
+        boolean plain = !name.isEmpty();
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+                plain = false;
+            }
+        }
+        if (!plain) {
+            throw new IOException("unexpected file name " + SOURCE + relative);
+        }
+    }
+
+    private static Map<String, Object> styleHandles(List<String> blocks, Set<String> present) throws IOException {
+        List<Object> perBlock = new ArrayList<>();
+        for (String dir : blocks) {
+            for (String kind : KINDS) {
+                String file = "blocks/" + dir + "/" + kind + ".min.css";
+                Map<String, Object> handle = new LinkedHashMap<>();
+                handle.put("handle", "wp-block-" + dir + (kind.equals("style") ? "" : "-" + kind));
+                handle.put("block", "core/" + dir);
+                handle.put("kind", kind);
+                handle.put("path", present.contains(file) ? "wp-includes/" + file : null);
+                perBlock.add(handle);
+            }
+        }
+        List<Object> shared = new ArrayList<>();
+        for (List<String> row : SHARED) {
+            if (!present.contains(row.get(1))) {
+                throw new IOException("the archive holds no " + SOURCE + row.get(1) + " for " + row.get(0));
+            }
+            Map<String, Object> handle = new LinkedHashMap<>();
+            handle.put("handle", row.get(0));
+            handle.put("block", null);
+            handle.put("kind", "shared");
+            handle.put("path", "wp-includes/" + row.get(1));
+            shared.add(handle);
+        }
+        Map<String, Object> all = new LinkedHashMap<>();
+        all.put("blocks", perBlock);
+        all.put("shared", shared);
+        return all;
+    }
+
+    private static String text(Map<String, byte[]> sources, String relative) throws IOException {
+        byte[] bytes = sources.get(relative);
+        if (bytes == null) {
+            throw new IOException("the archive holds no " + SOURCE + relative);
+        }
+        try {
+            return StandardCharsets.UTF_8
+                    .newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString();
+        } catch (CharacterCodingException e) {
+            throw new IOException(SOURCE + relative + " is not UTF-8", e);
+        }
+    }
+
+    private static byte[] utf8(String text) {
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+
+    // ---- sums and writing -----------------------------------------------------------------------------------------
+
+    static Map<String, String> sums(Map<String, byte[]> outputs) {
+        Map<String, String> sums = new TreeMap<>();
+        outputs.forEach((path, bytes) -> sums.put(path, HexFormat.of().formatHex(digest().digest(bytes))));
+        return sums;
+    }
+
+    static Map<String, String> parseSums(Path file) throws IOException {
+        if (!Files.isRegularFile(file)) {
+            throw new IOException("no expected sums file " + file + "; a new release starts with --write-sums");
+        }
+        Map<String, String> sums = new TreeMap<>();
+        for (String raw : Files.readAllLines(file, StandardCharsets.US_ASCII)) {
+            String line = raw.strip();
+            if (line.isEmpty() || line.startsWith("#")) {
+                continue;
+            }
+            int space = line.indexOf("  ");
+            String sum = space == 64 ? line.substring(0, 64) : "";
+            String path = space == 64 ? line.substring(66) : "";
+            if (!lowerHex(sum) || sum.isEmpty() || path.isEmpty() || sums.put(path, sum) != null) {
+                throw new IOException(file + ": a line must be '<sha256>  <path>', each path once: " + line);
+            }
+        }
+        return sums;
+    }
+
+    private static String difference(Map<String, String> expected, Map<String, String> actual, Path file) {
+        List<String> lines = new ArrayList<>();
+        for (String path : expected.keySet()) {
+            if (!actual.containsKey(path)) {
+                lines.add("missing " + path);
+            } else if (!actual.get(path).equals(expected.get(path))) {
+                lines.add("changed " + path);
+            }
+        }
+        for (String path : actual.keySet()) {
+            if (!expected.containsKey(path)) {
+                lines.add("unexpected " + path);
+            }
+        }
+        int shown = Math.min(lines.size(), 10);
+        return "the extracted files differ from " + file + " (" + lines.size() + " paths): "
+                + String.join(", ", lines.subList(0, shown)) + (shown < lines.size() ? ", ..." : "");
+    }
+
+    private static void write(Map<String, byte[]> outputs, Path outDir) throws IOException {
+        Path base = outDir.toAbsolutePath().normalize();
+        Path target = base;
+        for (String segment : ROOT.split("/")) {
+            target = target.resolve(segment);
+        }
+        Path staging = target.resolveSibling(VERSION + ".partial");
+        deleteTree(staging);
+        StringBuilder index = new StringBuilder();
+        for (Map.Entry<String, byte[]> output : outputs.entrySet()) {
+            Path file = staging.resolve(output.getKey()).normalize();
+            if (!file.startsWith(staging)) {
+                throw new IOException("the output path " + output.getKey() + " lies outside " + staging);
+            }
+            Files.createDirectories(file.getParent());
+            Files.write(file, output.getValue());
+            index.append(output.getKey()).append('\n');
+        }
+        Files.writeString(staging.resolve(INDEX), index, StandardCharsets.UTF_8);
+        deleteTree(target);
+        try {
+            Files.move(staging, target, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(staging, target);
+        }
+    }
+
+    private static void deleteTree(Path tree) throws IOException {
+        if (!Files.exists(tree)) {
+            return;
+        }
+        List<Path> paths;
+        try (Stream<Path> walk = Files.walk(tree)) {
+            paths = walk.sorted(Comparator.reverseOrder()).toList();
+        }
+        for (Path path : paths) {
+            Files.delete(path);
+        }
+    }
+
+    static String sha256(Path file) throws IOException {
+        MessageDigest digest = digest();
+        try (InputStream in = new DigestInputStream(Files.newInputStream(file), digest)) {
+            in.transferTo(OutputStream.nullOutputStream());
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static MessageDigest digest() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static boolean lowerHex(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // ---- the PHP literal reader -----------------------------------------------------------------------------------
+
+    /**
+     * A fail-closed reader of the literal PHP the three data sources are written in. Arrays become
+     * {@code LinkedHashMap<String, Object>} (keyed) or {@code List<Object>} (a list, or empty), strings stay strings.
+     */
+    static final class Php {
+
+        private final String file;
+        private final String src;
+        private int pos;
+
+        private Php(String file, String src) {
+            this.file = file;
+            this.src = src;
+        }
+
+        /** The manifest: {@code <?php}, comments, the direct-access guard, {@code return array(...);}, the end. */
+        static Object iconManifest(String file, String src) throws IOException {
+            Php php = new Php(file, src);
+            if (!src.startsWith("<?php") || src.length() == 5 || !space(src.charAt(5))) {
+                throw php.fail("the file does not open with <?php");
+            }
+            php.pos = 5;
+            php.word("if");
+            php.token("(");
+            php.token("!");
+            php.word("defined");
+            php.token("(");
+            php.string("ABSPATH");
+            php.token(")");
+            php.token(")");
+            php.token("{");
+            php.word("die");
+            php.token("(");
+            php.quoted();
+            php.token(")");
+            php.token(";");
+            php.token("}");
+            php.word("return");
+            Object manifest = php.array(0);
+            php.token(";");
+            php.trivia();
+            if (php.pos != src.length()) {
+                throw php.fail("unexpected PHP after the array");
+            }
+            return manifest;
+        }
+
+        /** The social services: the {@code $services_data} array of the services function. */
+        static Object socialServices(String file, String src) throws IOException {
+            Php php = new Php(file, src);
+            int function = php.unique(SOCIAL_ANCHOR);
+            int start = src.indexOf(SOCIAL_ARRAY, function);
+            if (start < 0) {
+                php.pos = function;
+                throw php.fail("no " + SOCIAL_ARRAY + " after " + SOCIAL_ANCHOR);
+            }
+            php.pos = start + "$services_data".length();
+            php.token("=");
+            Object services = php.array(0);
+            php.token(";");
+            // the one statement that may follow: the filter call, which leaves the array as it is without a callback
+            php.variable("$services_data");
+            php.token("=");
+            php.word("apply_filters");
+            php.token("(");
+            php.string(SOCIAL_FILTER);
+            php.token(",");
+            php.variable("$services_data");
+            php.token(")");
+            php.token(";");
+            return services;
+        }
+
+        /** The playlist templates: the output of the function's inline text and its {@code printf} calls. */
+        static String playlistTemplates(String file, String src) throws IOException {
+            Php php = new Php(file, src);
+            php.pos = php.unique(PLAYLIST_ANCHOR) + PLAYLIST_ANCHOR.length();
+            php.token("?>");
+            StringBuilder out = new StringBuilder();
+            while (true) {
+                php.newlineAfterClose();
+                int open = src.indexOf("<?", php.pos);
+                if (open < 0) {
+                    throw php.fail("no <?php closes the inline text");
+                }
+                out.append(src, php.pos, open);
+                php.pos = open;
+                if (!src.startsWith("<?php", open) || open + 5 >= src.length() || !space(src.charAt(open + 5))) {
+                    throw php.fail("an open tag other than <?php");
+                }
+                php.pos = open + 5;
+                php.trivia();
+                if (php.at("}")) {
+                    return out.toString();
+                }
+                php.word("printf");
+                php.token("(");
+                php.word("_x");
+                php.token("(");
+                String format = php.quoted();
+                php.token(",");
+                php.quoted();
+                php.token(")");
+                php.token(",");
+                String argument = php.quoted();
+                php.token(")");
+                php.trivia();
+                if (php.at(";")) {
+                    php.pos++;
+                }
+                php.token("?>");
+                out.append(php.printf(format, argument));
+            }
+        }
+
+        private int unique(String anchor) throws IOException {
+            int at = src.indexOf(anchor);
+            if (at < 0 || src.indexOf(anchor, at + 1) >= 0) {
+                pos = Math.max(at, 0);
+                throw fail("the anchor " + anchor + (at < 0 ? " is missing" : " occurs more than once"));
+            }
+            return at;
+        }
+
+        /** PHP drops one newline ({@code \n}, {@code \r\n} or {@code \r}) directly after {@code ?>}. */
+        private void newlineAfterClose() {
+            if (src.startsWith("\r\n", pos)) {
+                pos += 2;
+            } else if (pos < src.length() && (src.charAt(pos) == '\n' || src.charAt(pos) == '\r')) {
+                pos++;
+            }
+        }
+
+        private String printf(String format, String argument) throws IOException {
+            StringBuilder out = new StringBuilder();
+            int uses = 0;
+            for (int i = 0; i < format.length(); i++) {
+                char c = format.charAt(i);
+                if (c != '%') {
+                    out.append(c);
+                } else if (format.startsWith("%%", i)) {
+                    out.append('%');
+                    i++;
+                } else if (format.startsWith("%s", i)) {
+                    out.append(argument);
+                    uses++;
+                    i++;
+                } else {
+                    throw fail("a printf format other than %s");
+                }
+            }
+            if (uses != 1) {
+                throw fail("a printf format that does not use its one argument once");
+            }
+            return out.toString();
+        }
+
+        private Object value(int depth) throws IOException {
+            trivia();
+            if (at("'")) {
+                return quoted();
+            }
+            if (atWord("array")) {
+                return array(depth);
+            }
+            if (atWord("_x")) {
+                word("_x");
+                token("(");
+                String text = quoted();
+                token(",");
+                quoted();
+                token(")");
+                return text;
+            }
+            throw fail("unsupported PHP");
+        }
+
+        private Object array(int depth) throws IOException {
+            if (depth >= MAX_DEPTH) {
+                throw fail("arrays nested deeper than " + MAX_DEPTH);
+            }
+            word("array");
+            token("(");
+            Map<String, Object> keyed = new LinkedHashMap<>();
+            List<Object> list = new ArrayList<>();
+            while (true) {
+                trivia();
+                if (at(")")) {
+                    pos++;
+                    break;
+                }
+                int start = pos;
+                Object item = value(depth + 1);
+                trivia();
+                if (at("=>")) {
+                    if (!(item instanceof String key) || src.charAt(start) != '\'' || !list.isEmpty()) {
+                        pos = start;
+                        throw fail("an array key that is not a single-quoted string, or a mixed array");
+                    }
+                    if (integerLike(key) || keyed.containsKey(key)) {
+                        pos = start;
+                        throw fail("an integer-like or repeated array key");
+                    }
+                    pos += 2;
+                    keyed.put(key, value(depth + 1));
+                } else if (!keyed.isEmpty()) {
+                    pos = start;
+                    throw fail("a mixed array");
+                } else {
+                    list.add(item);
+                }
+                trivia();
+                if (at(",")) {
+                    pos++;
+                } else if (!at(")")) {
+                    throw fail("unsupported PHP");
+                }
+            }
+            return keyed.isEmpty() ? list : keyed;
+        }
+
+        private static boolean integerLike(String key) {
+            String digits = key.startsWith("-") ? key.substring(1) : key;
+            if (digits.isEmpty() || digits.length() > 19) {
+                return false;
+            }
+            for (int i = 0; i < digits.length(); i++) {
+                if (digits.charAt(i) < '0' || digits.charAt(i) > '9') {
+                    return false;
+                }
+            }
+            return digits.equals("0") ? !key.startsWith("-") : digits.charAt(0) != '0';
+        }
+
+        /** A single-quoted string: {@code \\} and {@code \'} are escapes, every other character is itself. */
+        private String quoted() throws IOException {
+            trivia();
+            if (!at("'")) {
+                throw fail("expected a single-quoted string");
+            }
+            int start = pos;
+            pos++;
+            StringBuilder text = new StringBuilder();
+            while (pos < src.length()) {
+                char c = src.charAt(pos);
+                if (c == '\\'
+                        && pos + 1 < src.length()
+                        && (src.charAt(pos + 1) == '\\' || src.charAt(pos + 1) == '\'')) {
+                    text.append(src.charAt(pos + 1));
+                    pos += 2;
+                } else if (c == '\'') {
+                    pos++;
+                    return text.toString();
+                } else {
+                    text.append(c);
+                    pos++;
+                }
+            }
+            pos = start;
+            throw fail("an unterminated string");
+        }
+
+        private void string(String expected) throws IOException {
+            int start = pos;
+            if (!quoted().equals(expected)) {
+                pos = start;
+                throw fail("expected '" + expected + "'");
+            }
+        }
+
+        /** Skips white space, {@code //} comments (which must not hold {@code ?>}) and block comments. */
+        private void trivia() throws IOException {
+            while (pos < src.length()) {
+                char c = src.charAt(pos);
+                if (space(c)) {
+                    pos++;
+                } else if (src.startsWith("//", pos)) {
+                    while (pos < src.length() && src.charAt(pos) != '\n' && src.charAt(pos) != '\r') {
+                        if (src.startsWith("?>", pos)) {
+                            throw fail("a closing tag inside a line comment");
+                        }
+                        pos++;
+                    }
+                } else if (src.startsWith("/*", pos)) {
+                    int end = src.indexOf("*/", pos + 2);
+                    if (end < 0) {
+                        throw fail("an unterminated comment");
+                    }
+                    pos = end + 2;
+                } else {
+                    return;
+                }
+            }
+        }
+
+        private boolean at(String token) {
+            return src.startsWith(token, pos);
+        }
+
+        private boolean atWord(String word) {
+            return at(word) && (pos + word.length() >= src.length() || !identifier(src.charAt(pos + word.length())));
+        }
+
+        private void token(String token) throws IOException {
+            trivia();
+            if (!at(token)) {
+                throw fail("expected " + token);
+            }
+            pos += token.length();
+        }
+
+        private void variable(String name) throws IOException {
+            trivia();
+            if (!atWord(name)) {
+                throw fail("expected " + name);
+            }
+            pos += name.length();
+        }
+
+        private void word(String word) throws IOException {
+            trivia();
+            if (!atWord(word)) {
+                throw fail("expected " + word);
+            }
+            pos += word.length();
+        }
+
+        private static boolean space(char c) {
+            return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+        }
+
+        private static boolean identifier(char c) {
+            return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c > 0x7f;
+        }
+
+        private IOException fail(String what) {
+            return new IOException(file + ": " + what + " at offset " + pos);
+        }
+    }
+
+    // ---- JSON -----------------------------------------------------------------------------------------------------
+
+    /** Writes maps, lists, strings and null as JSON, two spaces per level, with a final newline. */
+    static final class Json {
+
+        private Json() {}
+
+        static String write(Object value) {
+            StringBuilder out = new StringBuilder();
+            write(out, value, 0);
+            return out.append('\n').toString();
+        }
+
+        private static void write(StringBuilder out, Object value, int level) {
+            if (value == null) {
+                out.append("null");
+            } else if (value instanceof String text) {
+                string(out, text);
+            } else if (value instanceof Map<?, ?> map) {
+                if (map.isEmpty()) {
+                    out.append("{}");
+                    return;
+                }
+                out.append('{');
+                String separator = "\n";
+                for (Map.Entry<?, ?> entry : map.entrySet()) {
+                    out.append(separator);
+                    indent(out, level + 1);
+                    string(out, (String) entry.getKey());
+                    out.append(": ");
+                    write(out, entry.getValue(), level + 1);
+                    separator = ",\n";
+                }
+                out.append('\n');
+                indent(out, level);
+                out.append('}');
+            } else if (value instanceof List<?> list) {
+                if (list.isEmpty()) {
+                    out.append("[]");
+                    return;
+                }
+                out.append('[');
+                String separator = "\n";
+                for (Object item : list) {
+                    out.append(separator);
+                    indent(out, level + 1);
+                    write(out, item, level + 1);
+                    separator = ",\n";
+                }
+                out.append('\n');
+                indent(out, level);
+                out.append(']');
+            } else {
+                throw new IllegalArgumentException("not a JSON value: " + value.getClass());
+            }
+        }
+
+        private static void indent(StringBuilder out, int level) {
+            out.append("  ".repeat(level));
+        }
+
+        private static void string(StringBuilder out, String text) {
+            out.append('"');
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                switch (c) {
+                    case '"' -> out.append("\\\"");
+                    case '\\' -> out.append("\\\\");
+                    case '\n' -> out.append("\\n");
+                    case '\r' -> out.append("\\r");
+                    case '\t' -> out.append("\\t");
+                    default -> {
+                        if (c < 0x20 || c == ' ' || c == ' ') {
+                            out.append(String.format("\\u%04x", (int) c));
+                        } else {
+                            out.append(c);
+                        }
+                    }
+                }
+            }
+            out.append('"');
+        }
+    }
+}

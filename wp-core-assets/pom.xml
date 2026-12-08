@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>org.quarkword.themes</groupId>
+    <artifactId>quarkword-themes-parent</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+  </parent>
+
+  <groupId>org.quarkword</groupId>
+  <artifactId>quarkword-wp-core-assets</artifactId>
+  <packaging>jar</packaging>
+
+  <name>QuarkWord Themes :: WordPress core assets</name>
+  <description>WordPress's core block data for QuarkWord applications: every core block.json, the icon library, the social link services, the playlist templates and the core block style handles, extracted at build time from the SHA-256 pinned WordPress release archive. GPLv2 or later, see META-INF/NOTICE.</description>
+
+  <licenses>
+    <license>
+      <name>GNU General Public License v2.0 or later</name>
+      <url>https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt</url>
+      <distribution>repo</distribution>
+    </license>
+  </licenses>
+
+  <properties>
+    <automatic.module.name>org.quarkword.wpcoreassets</automatic.module.name>
+    <!-- The expected SHA-256 of every extracted file; the QuarkWord repository's test data carries the same file. -->
+    <wpcoreassets.sums>${project.basedir}/wp-core-assets-${wordpress.version}.sha256</wpcoreassets.sums>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.assertj</groupId>
+      <artifactId>assertj-core</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <!-- The licence and the notice travel in the jar, which is what is distributed. -->
+    <resources>
+      <resource>
+        <directory>${project.basedir}/..</directory>
+        <targetPath>META-INF</targetPath>
+        <includes>
+          <include>LICENSE</include>
+          <include>NOTICE</include>
+        </includes>
+      </resource>
+    </resources>
+    <plugins>
+      <!-- The pinned WordPress release, checked against its SHA-256. Declared before the extractor: Maven runs one
+           phase's executions in declaration order. -->
+      <plugin>
+        <groupId>com.googlecode.maven-download-plugin</groupId>
+        <artifactId>download-maven-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>download-wordpress</id>
+            <phase>generate-resources</phase>
+            <goals>
+              <goal>wget</goal>
+            </goals>
+            <configuration>
+              <uri>https://downloads.wordpress.org/release/wordpress-${wordpress.version}.zip</uri>
+              <sha256>${wordpress.sha256}</sha256>
+              <outputDirectory>${project.build.directory}/downloads</outputDirectory>
+              <cacheDirectory>${themes.download.cache}</cacheDirectory>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <!-- Extracts the core block data into the jar's resources. The extractor checks the zip's SHA-256 again and writes
+           nothing unless every extracted file has its expected sum. It is a byte-identical copy of the QuarkWord
+           repository's file and keeps that file's package line; it sits under the matching folders because the
+           source launcher of JDK 22 and newer requires a file's path to end with its package. -->
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>extract-core-assets</id>
+            <phase>generate-resources</phase>
+            <goals>
+              <goal>exec</goal>
+            </goals>
+            <configuration>
+              <executable>${java.home}/bin/java</executable>
+              <arguments>
+                <argument>--source</argument>
+                <argument>21</argument>
+                <argument>${project.basedir}/src/build/org/quarkword/testing/wpcoreblocks/build/CoreAssetExtraction.java</argument>
+                <argument>${project.build.directory}/downloads/wordpress-${wordpress.version}.zip</argument>
+                <argument>${wordpress.sha256}</argument>
+                <argument>${wpcoreassets.sums}</argument>
+                <argument>${project.build.outputDirectory}</argument>
+              </arguments>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <configuration>
+          <systemPropertyVariables>
+            <wpcoreassets.sums>${wpcoreassets.sums}</wpcoreassets.sums>
+          </systemPropertyVariables>
+        </configuration>
+      </plugin>
+      <!-- Checks the packaged jar itself: its data files and its licence files. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-failsafe-plugin</artifactId>
+        <executions>
+          <execution>
+            <goals>
+              <goal>integration-test</goal>
+              <goal>verify</goal>
+            </goals>
+          </execution>
+        </executions>
+        <configuration>
+          <systemPropertyVariables>
+            <wpcoreassets.sums>${wpcoreassets.sums}</wpcoreassets.sums>
+            <wpcoreassets.jar>${project.build.directory}/${project.build.finalName}.jar</wpcoreassets.jar>
+          </systemPropertyVariables>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>

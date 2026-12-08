@@ -1,0 +1,48 @@
+QuarkWord Themes
+Copyright 2026 the QuarkWord contributors
+
+This repository and the artifacts it builds are licensed under the GNU General Public
+License, version 2 or later (see LICENSE), except the file named below under
+"The extractor".
+
+quarkword-wp-core-assets
+------------------------
+
+The quarkword-wp-core-assets jar carries data files of WordPress 7.1.3, under
+org/quarkword/wpcoreassets/7.1.3/: every wp-includes/blocks/<name>/block.json and
+wp-includes/images/icon-library/<file>.svg unchanged, and JSON or HTML conversions of
+the icon library manifest, the social link services, the playlist templates and the core
+block style handles (data/).
+
+WordPress - Web publishing software
+Copyright 2011-2026 by the contributors
+
+WordPress is free software; you can redistribute it and/or modify it under the terms
+of the GNU General Public License as published by the Free Software Foundation; either
+version 2 of the License, or (at your option) any later version.
+
+WordPress is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+PURPOSE. See the GNU General Public License for more details.
+
+Corresponding source. The jar's data is produced, with no other input, from the
+WordPress 7.1.3 release archive
+  https://downloads.wordpress.org/release/wordpress-7.1.3.zip
+  SHA-256 eb58a90ed55147f90f7bd55d0d3334960a69b7e8a4cc142c8ddfea8965218227
+by CoreAssetExtraction.java (under wp-core-assets/src/build/) of this repository
+(https://github.com/QuarkWord/quarkword-themes), which checks the archive's SHA-256 and
+the SHA-256 of every file it writes against wp-core-assets/wp-core-assets-7.1.3.sha256.
+WordPress's own source is the archive above.
+
+The extractor
+-------------
+
+wp-core-assets/src/build/org/quarkword/testing/wpcoreblocks/build/CoreAssetExtraction.java
+is QuarkWord's own code, a byte-identical copy of the file of the same name in the
+QuarkWord repository (https://github.com/QuarkWord/quarkword, testing/wp-core-blocks).
+It keeps that repository's licence, the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0), inside this GPL-licensed repository. It is
+a build tool: it runs while the jar is built and is not part of the jar. The Apache
+License, Version 2.0 is compatible with version 3 of the GNU General Public License,
+which the jar's "or later" licence allows, so the jar's corresponding source, this file
+included, is complete under the jar's licence.
