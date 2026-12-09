@@ -13,7 +13,7 @@
   <packaging>jar</packaging>
 
   <name>QuarkWord Themes :: WordPress core assets</name>
-  <description>WordPress's core block data for QuarkWord applications: every core block.json, the icon library, the social link services, the playlist templates and the core block style handles, extracted at build time from the SHA-256 pinned WordPress release archive. GPLv2 or later, see META-INF/NOTICE.</description>
+  <description>WordPress's core block data for QuarkWord applications: every core block.json, the icon library, the social link services, the playlist templates, the core block style handles and the core blocks' registration order, extracted at build time from the SHA-256 pinned WordPress release archive. GPLv2 or later, see META-INF/NOTICE.</description>
 
   <licenses>
     <license>

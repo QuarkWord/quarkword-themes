@@ -62,9 +62,8 @@
     <download-maven-plugin.version>1.13.0</download-maven-plugin.version>
     <exec-maven-plugin.version>3.6.4</exec-maven-plugin.version>
 
-    <!-- Extra JVM flags for test forks. They are here because the maintainers' build host faults
-         under heavy multi-threaded JIT load (C1 only, 8 visible processors); they are not needed
-         for correctness. Override with -Dsurefire.argLine.additional=... -->
+    <!-- Extra JVM flags for test forks (C1 only, 8 visible processors) that keep test runs light;
+         they are not needed for correctness. Override with -Dsurefire.argLine.additional=... -->
     <surefire.argLine.additional>-XX:TieredStopAtLevel=1 -XX:ActiveProcessorCount=8</surefire.argLine.additional>
   </properties>
 
