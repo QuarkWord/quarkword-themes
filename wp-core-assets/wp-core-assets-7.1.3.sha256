@@ -1,4 +1,5 @@
 # SHA-256 of every file CoreAssetExtraction writes for WordPress 7.1.3, except index.txt
+67ed0a307ca36f90c05d5f1bb057eb90b4f3f9d665d20c4185b03ee495235841  data/block-order.json
 6d5450f95d7623ca9dbd0fd3731fdc5f9c83a94be851883c15c3932a0b6888d5  data/icons.json
 01f527686c9df6a8ceca215f79a81a8ac973279b0897510036d2ad99767003e6  data/playlist-templates.html
 002be4596728b541c2a9f40eed6bf05a56aa25e0b4312d57318158349254277a  data/social-services.json

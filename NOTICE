@@ -11,8 +11,8 @@ quarkword-wp-core-assets
 The quarkword-wp-core-assets jar carries data files of WordPress 7.1.3, under
 org/quarkword/wpcoreassets/7.1.3/: every wp-includes/blocks/<name>/block.json and
 wp-includes/images/icon-library/<file>.svg unchanged, and JSON or HTML conversions of
-the icon library manifest, the social link services, the playlist templates and the core
-block style handles (data/).
+the icon library manifest, the social link services, the playlist templates, the core
+block style handles and the core blocks' registration order (data/).
 
 WordPress - Web publishing software
 Copyright 2011-2026 by the contributors

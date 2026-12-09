@@ -21,6 +21,7 @@ A jar of WordPress 7.1.3's core block data, extracted at build time from the SHA
 - `data/social-services.json`: the social link services (name and SVG icon), in WordPress's order;
 - `data/playlist-templates.html`: the playlist templates WordPress prints, for en_US;
 - `data/style-handles.json`: the style handles WordPress registers for the core blocks, with their stylesheet paths;
+- `data/block-order.json`: the core block names in the order WordPress registers them;
 - `index.txt`: every other file of the tree, one path per line, sorted.
 
 The files under `wp-includes/` sit at the paths WordPress gives them, so the tree can later serve `/wp-includes/**`

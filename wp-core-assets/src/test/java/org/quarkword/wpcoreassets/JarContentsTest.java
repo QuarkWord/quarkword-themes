@@ -52,7 +52,8 @@ class JarContentsTest {
                         "data/icons.json",
                         "data/social-services.json",
                         "data/playlist-templates.html",
-                        "data/style-handles.json");
+                        "data/style-handles.json",
+                        "data/block-order.json");
     }
 
     private static byte[] resource(String name) throws IOException {

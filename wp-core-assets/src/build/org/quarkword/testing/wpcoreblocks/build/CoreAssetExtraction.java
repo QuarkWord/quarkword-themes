@@ -50,6 +50,9 @@ import java.util.zip.ZipInputStream;
  *       play no part. Paths are the minified
  *       stylesheets WordPress registers when scripts are not debugged, relative to the site root;
  *       {@code wp-block-library} is the stylesheet registered when core block assets load separately;
+ *   <li>{@code data/block-order.json}: the core block names in the order WordPress registers them: its two widget
+ *       blocks, then the blocks that have a {@code blocks/<name>.php}, then the others, each group in byte order of the
+ *       folder name;
  *   <li>{@code index.txt}: every other output path, one per line, sorted. It is written last and is not in the sums
  *       file.
  * </ul>
@@ -96,6 +99,9 @@ public final class CoreAssetExtraction {
 
     /** The per-block style kinds, in output order, and the stylesheet file of each. */
     static final List<String> KINDS = List.of("style", "editor", "theme");
+
+    /** The blocks WordPress registers before the other core blocks (its widget blocks). */
+    static final List<String> FIRST_BLOCKS = List.of("legacy-widget", "widget-group");
 
     /** The shared block style handles and their stylesheets, in output order. */
     static final List<List<String>> SHARED = List.of(
@@ -291,7 +297,37 @@ public final class CoreAssetExtraction {
                 utf8(Json.write(Php.socialServices(SOURCE + SOCIAL, text(sources, SOCIAL)))));
         outputs.put("data/playlist-templates.html", utf8(Php.playlistTemplates(SOURCE + MEDIA, text(sources, MEDIA))));
         outputs.put("data/style-handles.json", utf8(Json.write(styleHandles(blocks, present))));
+        outputs.put("data/block-order.json", utf8(Json.write(blockOrder(blocks, present))));
         return outputs;
+    }
+
+    /**
+     * The core block names in the order WordPress registers them at {@code init}: {@link #FIRST_BLOCKS} first, then the
+     * blocks that have a {@code blocks/<name>.php} (rendered on the server), then the others, each group in byte order
+     * of the folder name.
+     */
+    private static List<String> blockOrder(List<String> blocks, Set<String> present) throws IOException {
+        List<String> dirs = new ArrayList<>(blocks);
+        dirs.sort(null);
+        List<String> first = new ArrayList<>();
+        List<String> server = new ArrayList<>();
+        List<String> others = new ArrayList<>();
+        for (String dir : dirs) {
+            if (FIRST_BLOCKS.contains(dir)) {
+                continue;
+            }
+            (present.contains("blocks/" + dir + ".php") ? server : others).add("core/" + dir);
+        }
+        for (String dir : FIRST_BLOCKS) {
+            if (!dirs.contains(dir)) {
+                throw new IOException("the archive holds no " + SOURCE + "blocks/" + dir + "/block.json");
+            }
+            first.add("core/" + dir);
+        }
+        List<String> order = new ArrayList<>(first);
+        order.addAll(server);
+        order.addAll(others);
+        return order;
     }
 
     private static void requirePlainName(String relative, String name) throws IOException {
