@@ -21,6 +21,7 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -53,6 +54,11 @@ import java.util.zip.ZipInputStream;
  *   <li>{@code data/block-order.json}: the core block names in the order WordPress registers them: its two widget
  *       blocks, then the blocks that have a {@code blocks/<name>.php}, then the others, each group in byte order of the
  *       folder name;
+ *   <li>{@code data/core-patterns.json}: the core block patterns WordPress registers while the theme supports
+ *       {@code core-block-patterns}, in its order: {@code name} ({@code core/<file>}) and the fields of the pattern
+ *       file's array ({@code title}, {@code blockTypes}, {@code categories}, {@code content}) in English;
+ *   <li>{@code data/core-pattern-categories.json}: the core pattern categories in registration order: {@code name},
+ *       {@code label}, {@code description}, in English;
  *   <li>{@code index.txt}: every other output path, one per line, sorted. It is written last and is not in the sums
  *       file.
  * </ul>
@@ -63,9 +69,13 @@ import java.util.zip.ZipInputStream;
  * single-quoted strings, {@code array(...)} with {@code =>}, {@code _x('text', 'context')}, comments and white space (for the social
  * services, the array's statement and then exactly the services filter call),
  * and for the playlist templates the inline text between {@code ?>} and {@code <?php} (without the one newline that
- * directly follows {@code ?>}, as PHP drops it) and {@code printf(_x('format', 'context'), 'argument')}. Anything else
- * stops the extraction with the file and the offset. Nothing is written unless every sum matches; the tree is built
- * beside its final place and moved there whole.
+ * directly follows {@code ?>}, as PHP drops it) and {@code printf(_x('format', 'context'), 'argument')}. The core
+ * patterns come from the body of one function of {@code block-patterns.php}, read in its exact shape (the support
+ * check, the literal list of pattern names, the loop that requires each {@code block-patterns/<name>.php}, marks it
+ * {@code core} and registers it as {@code core/<name>}, then the category registrations, each with an {@code _x}
+ * label and an {@code __} description); the rest of that file is never read. Each listed pattern file is evaluated by
+ * {@link #evaluatePattern}, a closed evaluator. Anything else stops the extraction with the file and the offset.
+ * Nothing is written unless every sum matches; the tree is built beside its final place and moved there whole.
  *
  * <p>Command line: {@code [--write-sums] <zip> <sha256> <sums> <outDir>}. With {@code --write-sums} the sums file is
  * written from this run instead of checked (the bootstrap of a new release).
@@ -97,6 +107,18 @@ public final class CoreAssetExtraction {
     static final String SOCIAL_FILTER = "block_core_social_link_get_services";
     static final String PLAYLIST_ANCHOR = "function wp_underscore_playlist_templates() {";
 
+    static final String PATTERNS = "block-patterns.php";
+    static final String PATTERN_FOLDER = "block-patterns/";
+    static final String PATTERNS_ANCHOR = "function _register_core_block_patterns_and_categories() {";
+
+    /** What {@code get_template_directory_uri()} becomes in an evaluated pattern: the parent theme's URL, per site. */
+    public static final String TEMPLATE_URI = "{theme:templateUri}";
+
+    /** The fields a core pattern file's array may hold, each a text or a list of texts. */
+    static final Set<String> PATTERN_TEXTS = Set.of("title", "description", "content");
+
+    static final Set<String> PATTERN_LISTS = Set.of("blockTypes", "categories", "keywords");
+
     /** The per-block style kinds, in output order, and the stylesheet file of each. */
     static final List<String> KINDS = List.of("style", "editor", "theme");
 
@@ -113,6 +135,22 @@ public final class CoreAssetExtraction {
             List.of("wp-block-template-skip-link", "css/wp-block-template-skip-link.min.css"));
 
     private CoreAssetExtraction() {}
+
+    /**
+     * Evaluates a WordPress pattern file with a closed evaluator: the text the file prints, or, for a file that returns
+     * an array, the array ({@code Map} or {@code List} of texts and arrays). Translations are English (the text as
+     * given); {@code esc_html} and {@code esc_attr} escape as WordPress does ({@code ' } as {@code &#039;}, an entity
+     * already there kept); {@code esc_url} takes only an {@code http(s)} URL literal of URL-safe characters, given as
+     * it is, or {@code get_template_directory_uri()} with such a literal tail, given as {@value #TEMPLATE_URI} and the
+     * tail; {@code wp_kses_post} only text whose tags are a few plain inline ones, given as it is; {@code printf} only
+     * {@code %s} and {@code %n$s} over values of these calls. Any variable, condition, other call or other construct
+     * fails with the file, the offset and the token, and so does an input WordPress would print otherwise: a numeric
+     * entity of a code point WordPress does not keep, {@code <br/>} in {@code wp_kses_post}, an encoded line break in
+     * {@code esc_url}.
+     */
+    public static Object evaluatePattern(String file, String src) throws IOException {
+        return Php.evaluatePattern(file, src);
+    }
 
     /** Runs the command line; prints the failure and exits with 1 when the extraction fails. */
     public static void main(String[] args) {
@@ -245,7 +283,16 @@ public final class CoreAssetExtraction {
                 || iconFile(relative) != null
                 || relative.equals(MANIFEST)
                 || relative.equals(SOCIAL)
-                || relative.equals(MEDIA);
+                || relative.equals(MEDIA)
+                || relative.equals(PATTERNS)
+                || patternFile(relative);
+    }
+
+    /** Whether {@code relative} is a file directly in {@code block-patterns/}. */
+    private static boolean patternFile(String relative) {
+        return relative.startsWith(PATTERN_FOLDER)
+                && relative.endsWith(".php")
+                && relative.indexOf('/', PATTERN_FOLDER.length()) < 0;
     }
 
     /** The block directory of {@code blocks/<name>/block.json}, else null. */
@@ -298,7 +345,46 @@ public final class CoreAssetExtraction {
         outputs.put("data/playlist-templates.html", utf8(Php.playlistTemplates(SOURCE + MEDIA, text(sources, MEDIA))));
         outputs.put("data/style-handles.json", utf8(Json.write(styleHandles(blocks, present))));
         outputs.put("data/block-order.json", utf8(Json.write(blockOrder(blocks, present))));
+        Php.Registration registration = Php.registration(SOURCE + PATTERNS, text(sources, PATTERNS));
+        outputs.put("data/core-patterns.json", utf8(Json.write(corePatterns(registration.patterns(), sources))));
+        outputs.put("data/core-pattern-categories.json", utf8(Json.write(registration.categories())));
         return outputs;
+    }
+
+    /**
+     * The listed core patterns, each named {@code core/<name>} with the fields of its file's array in the file's
+     * order. A name listed twice keeps its first place, as {@code register_block_pattern} replaces in place.
+     */
+    private static List<Object> corePatterns(List<String> names, Map<String, byte[]> sources) throws IOException {
+        Map<String, Object> patterns = new LinkedHashMap<>();
+        for (String name : names) {
+            String relative = PATTERN_FOLDER + name + ".php";
+            requirePlainName(relative, name);
+            Object value = Php.evaluatePattern(SOURCE + relative, text(sources, relative));
+            if (!(value instanceof Map<?, ?> fields)) {
+                throw new IOException(SOURCE + relative + ": the core pattern file does not return an array");
+            }
+            Map<String, Object> pattern = new LinkedHashMap<>();
+            pattern.put("name", "core/" + name);
+            for (Map.Entry<?, ?> field : fields.entrySet()) {
+                String key = (String) field.getKey();
+                Object item = field.getValue();
+                boolean text = PATTERN_TEXTS.contains(key) && item instanceof String;
+                boolean list = PATTERN_LISTS.contains(key)
+                        && item instanceof List<?> values
+                        && values.stream().allMatch(String.class::isInstance);
+                if (!text && !list) {
+                    throw new IOException(SOURCE + relative + ": the core pattern field " + key
+                            + " is not one the extractor knows, or not of its kind");
+                }
+                pattern.put(key, item);
+            }
+            if (!(pattern.get("title") instanceof String) || !(pattern.get("content") instanceof String)) {
+                throw new IOException(SOURCE + relative + ": the core pattern has no title or no content");
+            }
+            patterns.put(name, pattern);
+        }
+        return new ArrayList<>(patterns.values());
     }
 
     /**
@@ -511,7 +597,8 @@ public final class CoreAssetExtraction {
     // ---- the PHP literal reader -----------------------------------------------------------------------------------
 
     /**
-     * A fail-closed reader of the literal PHP the three data sources are written in. Arrays become
+     * A fail-closed reader of the literal PHP the three data sources are written in, of the core patterns'
+     * registration function, and a closed evaluator of pattern files. Arrays become
      * {@code LinkedHashMap<String, Object>} (keyed) or {@code List<Object>} (a list, or empty), strings stay strings.
      */
     static final class Php {
@@ -623,6 +710,605 @@ public final class CoreAssetExtraction {
                 php.token("?>");
                 out.append(php.printf(format, argument));
             }
+        }
+
+        /** The core pattern names, in the list's order, and the core categories, in registration order. */
+        record Registration(List<String> patterns, List<Object> categories) {}
+
+        /**
+         * The body of the core patterns' registration function, in its exact shape: the support check, the literal
+         * list of names, the loop that requires, marks and registers each file, then the category registrations. Any
+         * other statement, or another name for a variable the shape uses twice, stops the extraction.
+         */
+        static Registration registration(String file, String src) throws IOException {
+            Php php = new Php(file, src);
+            php.pos = php.unique(PATTERNS_ANCHOR) + PATTERNS_ANCHOR.length();
+            String support = php.anyVariable();
+            php.token("=");
+            php.word("get_theme_support");
+            php.token("(");
+            php.string("core-block-patterns");
+            php.token(")");
+            php.token(";");
+            php.word("if");
+            php.token("(");
+            php.variable(support);
+            php.token(")");
+            php.token("{");
+            String list = php.anyVariable();
+            php.token("=");
+            php.trivia();
+            int at = php.pos;
+            Object names = php.array(0);
+            if (!(names instanceof List<?> items)
+                    || items.isEmpty()
+                    || !items.stream().allMatch(String.class::isInstance)) {
+                php.pos = at;
+                throw php.fail("the pattern names are not a list of texts");
+            }
+            php.token(";");
+            php.word("foreach");
+            php.token("(");
+            php.variable(list);
+            php.word("as");
+            String each = php.anyVariable();
+            php.token(")");
+            php.token("{");
+            String pattern = php.anyVariable();
+            php.token("=");
+            php.word("require");
+            php.word("__DIR__");
+            php.token(".");
+            php.string("/" + PATTERN_FOLDER);
+            php.token(".");
+            php.variable(each);
+            php.token(".");
+            php.string(".php");
+            php.token(";");
+            php.variable(pattern);
+            php.token("[");
+            php.string("source");
+            php.token("]");
+            php.token("=");
+            php.string("core");
+            php.token(";");
+            php.word("register_block_pattern");
+            php.token("(");
+            php.string("core/");
+            php.token(".");
+            php.variable(each);
+            php.token(",");
+            php.variable(pattern);
+            php.token(")");
+            php.token(";");
+            php.token("}");
+            php.token("}");
+            Map<String, Object> categories = new LinkedHashMap<>();
+            while (true) {
+                php.trivia();
+                if (php.at("}")) {
+                    break;
+                }
+                php.word("register_block_pattern_category");
+                php.token("(");
+                php.trivia();
+                int start = php.pos;
+                String name = php.quoted();
+                if (name.isEmpty()) {
+                    php.pos = start;
+                    throw php.fail("an empty category name");
+                }
+                php.token(",");
+                php.word("array");
+                php.token("(");
+                php.string("label");
+                php.token("=>");
+                php.word("_x");
+                php.token("(");
+                String label = php.quoted();
+                php.token(",");
+                php.quoted();
+                php.token(")");
+                php.token(",");
+                php.string("description");
+                php.token("=>");
+                php.word("__");
+                php.token("(");
+                String description = php.quoted();
+                php.token(")");
+                php.trivia();
+                if (php.at(",")) {
+                    php.pos++;
+                }
+                php.token(")");
+                php.token(")");
+                php.token(";");
+                Map<String, Object> category = new LinkedHashMap<>();
+                category.put("name", name);
+                category.put("label", label);
+                category.put("description", description);
+                categories.put(name, category);
+            }
+            if (categories.isEmpty()) {
+                throw php.fail("no category is registered");
+            }
+            List<String> patterns = new ArrayList<>();
+            for (Object name : (List<?>) names) {
+                patterns.add((String) name);
+            }
+            return new Registration(List.copyOf(patterns), new ArrayList<>(categories.values()));
+        }
+
+        /** See {@link CoreAssetExtraction#evaluatePattern}. */
+        static Object evaluatePattern(String file, String src) throws IOException {
+            Php php = new Php(file, src);
+            if (!src.startsWith("<?php") || src.length() == 5 || !space(src.charAt(5))) {
+                throw php.fail("the file does not open with <?php");
+            }
+            php.pos = 5;
+            StringBuilder out = new StringBuilder();
+            Object returned = null;
+            while (true) {
+                php.trivia();
+                if (php.pos == src.length()) {
+                    break;
+                }
+                if (returned != null) {
+                    throw php.fail("PHP after the return");
+                }
+                if (php.at("?>")) {
+                    php.pos += 2;
+                    php.newlineAfterClose();
+                    int open = src.indexOf("<?", php.pos);
+                    if (open < 0) {
+                        out.append(src, php.pos, src.length());
+                        php.pos = src.length();
+                        break;
+                    }
+                    out.append(src, php.pos, open);
+                    php.pos = open;
+                    if (!src.startsWith("<?php", open) || open + 5 >= src.length() || !space(src.charAt(open + 5))) {
+                        throw php.fail("an open tag other than <?php");
+                    }
+                    php.pos = open + 5;
+                } else if (php.atWord("return")) {
+                    if (!out.isEmpty()) {
+                        throw php.fail("a file that prints text and returns a value");
+                    }
+                    php.word("return");
+                    php.trivia();
+                    if (!php.atWord("array")) {
+                        throw php.fail("a return of something other than an array");
+                    }
+                    returned = php.evalArray(0);
+                    php.token(";");
+                } else {
+                    php.statement(out);
+                }
+            }
+            return returned != null ? returned : out.toString();
+        }
+
+        /** One statement that prints: {@code echo}, {@code esc_html_e}, {@code esc_attr_e} or {@code printf}. */
+        private void statement(StringBuilder out) throws IOException {
+            int start = pos;
+            String name = identifier();
+            switch (name) {
+                case "echo" -> out.append(expression());
+                case "esc_html_e", "esc_attr_e" -> {
+                    token("(");
+                    String text = translated(false);
+                    token(")");
+                    out.append(escape(text));
+                }
+                case "printf" -> {
+                    token("(");
+                    String format = expression();
+                    List<String> arguments = new ArrayList<>();
+                    trivia();
+                    while (at(",")) {
+                        pos++;
+                        arguments.add(expression());
+                        trivia();
+                    }
+                    token(")");
+                    out.append(format(format, arguments));
+                }
+                default -> {
+                    pos = start;
+                    throw fail("unsupported PHP " + quote(name));
+                }
+            }
+            trivia();
+            if (at(";")) {
+                pos++;
+            } else if (!at("?>")) {
+                throw fail("unsupported PHP after a statement");
+            }
+        }
+
+        /** A concatenation of texts and of values of the closed call set. */
+        private String expression() throws IOException {
+            StringBuilder value = new StringBuilder(term());
+            trivia();
+            while (at(".") && !at("..")) {
+                pos++;
+                value.append(term());
+                trivia();
+            }
+            return value.toString();
+        }
+
+        private String term() throws IOException {
+            trivia();
+            if (at("'")) {
+                return quoted();
+            }
+            int start = pos;
+            String name = identifier();
+            switch (name) {
+                case "__", "_x" -> {
+                    token("(");
+                    String text = translated(name.equals("_x"));
+                    token(")");
+                    return text;
+                }
+                case "esc_html__", "esc_attr__", "esc_html_x", "esc_attr_x" -> {
+                    token("(");
+                    String text = translated(name.endsWith("_x"));
+                    token(")");
+                    return escape(text);
+                }
+                case "esc_html", "esc_attr" -> {
+                    token("(");
+                    String text = expression();
+                    token(")");
+                    return escape(text);
+                }
+                case "esc_url" -> {
+                    token("(");
+                    String url = url();
+                    token(")");
+                    return url;
+                }
+                case "wp_kses_post" -> {
+                    token("(");
+                    trivia();
+                    int at = pos;
+                    String text = expression();
+                    token(")");
+                    return ksesPost(text, at);
+                }
+                default -> {
+                    pos = start;
+                    throw fail("unsupported PHP " + quote(name));
+                }
+            }
+        }
+
+        /**
+         * The argument of {@code esc_url}: {@code get_template_directory_uri()} with an optional literal tail, or a
+         * text that is an {@code http(s)} URL of URL-safe characters, neither holding an encoded line break
+         * ({@code %0a}, {@code %0d}, which {@code esc_url} strips); both stay as they are, the call becoming
+         * {@value CoreAssetExtraction#TEMPLATE_URI}.
+         */
+        private String url() throws IOException {
+            trivia();
+            int start = pos;
+            if (atWord("get_template_directory_uri")) {
+                word("get_template_directory_uri");
+                token("(");
+                token(")");
+                trivia();
+                String tail = "";
+                if (at(".")) {
+                    pos++;
+                    trivia();
+                    int at = pos;
+                    tail = quoted();
+                    if (!tail.startsWith("/") || !urlSafe(tail) || lineBreak(tail)) {
+                        pos = at;
+                        throw fail("a template URL tail that is not a URL-safe path");
+                    }
+                }
+                return TEMPLATE_URI + tail;
+            }
+            String url = expression();
+            if (!(url.startsWith("https://") || url.startsWith("http://")) || !urlSafe(url) || lineBreak(url)) {
+                pos = start;
+                throw fail("esc_url over something other than an http(s) URL of URL-safe characters");
+            }
+            return url;
+        }
+
+        /** Whether a URL holds an encoded line break, which {@code esc_url} strips. */
+        private static boolean lineBreak(String url) {
+            String lower = url.toLowerCase(Locale.ROOT);
+            return lower.contains("%0a") || lower.contains("%0d");
+        }
+
+        private static boolean urlSafe(String url) {
+            for (int i = 0; i < url.length(); i++) {
+                char c = url.charAt(i);
+                boolean safe = (c >= 'a' && c <= 'z')
+                        || (c >= 'A' && c <= 'Z')
+                        || (c >= '0' && c <= '9')
+                        || "-._~:/?#@!$()*+,;=%".indexOf(c) >= 0;
+                if (!safe) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /** The text of a translation call's literal arguments: the text, a context for {@code _x}, a text domain. */
+        private String translated(boolean context) throws IOException {
+            String text = quoted();
+            if (context) {
+                token(",");
+                quoted();
+            }
+            trivia();
+            if (at(",")) {
+                pos++;
+                quoted();
+            }
+            return text;
+        }
+
+        /** WordPress's {@code esc_html} and {@code esc_attr} of a valid UTF-8 text. */
+        private String escape(String text) throws IOException {
+            StringBuilder out = new StringBuilder(text.length());
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                switch (c) {
+                    case '<' -> out.append("&lt;");
+                    case '>' -> out.append("&gt;");
+                    case '"' -> out.append("&quot;");
+                    case '\'' -> out.append("&#039;");
+                    case '&' -> {
+                        int end = entityEnd(text, i);
+                        if (end < 0) {
+                            out.append("&amp;");
+                        } else {
+                            out.append(text, i, end);
+                            i = end - 1;
+                        }
+                    }
+                    default -> out.append(c);
+                }
+            }
+            return out.toString();
+        }
+
+        /** Named entities WordPress keeps as they are when it escapes. */
+        private static final Set<String> ENTITIES = Set.of(
+                "amp", "lt", "gt", "quot", "nbsp", "hellip", "mdash", "ndash", "lsquo", "rsquo", "ldquo", "rdquo",
+                "copy", "reg", "trade", "middot", "bull", "times");
+
+        /**
+         * The end of the entity at {@code at}, or -1 when the {@code &} starts none; an entity WordPress might
+         * rewrite (another name, a number written with leading zeros, or a code point WordPress does not keep) stops
+         * the extraction.
+         */
+        private int entityEnd(String text, int at) throws IOException {
+            int semicolon = text.indexOf(';', at);
+            if (semicolon < 0 || semicolon - at > 12) {
+                return -1;
+            }
+            String body = text.substring(at + 1, semicolon);
+            if (ENTITIES.contains(body)) {
+                return semicolon + 1;
+            }
+            boolean name = !body.isEmpty();
+            for (int i = 0; i < body.length(); i++) {
+                char c = body.charAt(i);
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '#')) {
+                    name = false;
+                }
+            }
+            if (!name) {
+                return -1;
+            }
+            if (body.matches("#[1-9][0-9]{0,6}") && validUnicode(Integer.parseInt(body.substring(1)))) {
+                return semicolon + 1;
+            }
+            throw fail("an entity the evaluator does not know: &" + body + ";");
+        }
+
+        /** The code points WordPress keeps as numeric entities; it rewrites the others as text. */
+        private static boolean validUnicode(int code) {
+            return code == 0x9
+                    || code == 0xA
+                    || code == 0xD
+                    || (code >= 0x20 && code <= 0xD7FF)
+                    || (code >= 0xE000 && code <= 0xFFFD)
+                    || (code >= 0x10000 && code <= 0x10FFFF);
+        }
+
+        /**
+         * {@code wp_kses_post} of a text whose tags are only {@code strong}, {@code em}, {@code sub}, {@code sup},
+         * {@code cite}, {@code br} written {@code <br>} or {@code <br />} ({@code <br/>} WordPress rewrites),
+         * {@code span} with a {@code lang} of two or three letters, and links whose {@code href} is {@code #} or an
+         * {@code http(s)} URL, with an optional {@code rel="nofollow"}: such a text stays as it is; anything else stops
+         * the extraction.
+         */
+        private String ksesPost(String text, int at) throws IOException {
+            int i = 0;
+            while (i < text.length()) {
+                char c = text.charAt(i);
+                if (c == '>') {
+                    pos = at;
+                    throw fail("wp_kses_post over a stray >");
+                }
+                if (c == '&' && entityEnd(text, i) < 0) {
+                    pos = at;
+                    throw fail("wp_kses_post over a bare &");
+                }
+                if (c != '<') {
+                    i++;
+                    continue;
+                }
+                int end = text.indexOf('>', i);
+                String tag = end < 0 ? "" : text.substring(i, end + 1);
+                if (!plainTag(tag)) {
+                    pos = at;
+                    throw fail("wp_kses_post over a tag the evaluator does not know: " + quote(tag));
+                }
+                i = end + 1;
+            }
+            return text;
+        }
+
+        private static boolean plainTag(String tag) {
+            if (tag.matches("</?(strong|em|sub|sup|cite)>|<br>|<br />|</a>|</span>|<span lang=\"[a-z]{2,3}\">")) {
+                return true;
+            }
+            String open = "<a href=\"";
+            if (!tag.startsWith(open)) {
+                return false;
+            }
+            int close = tag.indexOf('"', open.length());
+            if (close < 0) {
+                return false;
+            }
+            String href = tag.substring(open.length(), close);
+            String rest = tag.substring(close + 1);
+            return (href.equals("#") || href.startsWith("https://") || href.startsWith("http://"))
+                    && urlSafe(href)
+                    && (rest.equals(">") || rest.equals(" rel=\"nofollow\">"));
+        }
+
+        /** PHP's {@code printf} formats {@code %s}, {@code %n$s} and {@code %%}; every argument is used. */
+        private String format(String format, List<String> arguments) throws IOException {
+            StringBuilder out = new StringBuilder();
+            Set<Integer> used = new HashSet<>();
+            int next = 0;
+            for (int i = 0; i < format.length(); i++) {
+                char c = format.charAt(i);
+                if (c != '%') {
+                    out.append(c);
+                    continue;
+                }
+                if (format.startsWith("%%", i)) {
+                    out.append('%');
+                    i++;
+                    continue;
+                }
+                int index;
+                int end;
+                if (format.startsWith("%s", i)) {
+                    index = next++;
+                    end = i + 2;
+                } else {
+                    int dollar = format.indexOf("$s", i);
+                    String digits = dollar < 0 ? "" : format.substring(i + 1, dollar);
+                    if (!digits.matches("[1-9][0-9]?")) {
+                        throw fail("a printf format other than %s and %n$s");
+                    }
+                    index = Integer.parseInt(digits) - 1;
+                    end = dollar + 2;
+                }
+                if (index >= arguments.size()) {
+                    throw fail("a printf format that uses an argument it is not given");
+                }
+                out.append(arguments.get(index));
+                used.add(index);
+                i = end - 1;
+            }
+            if (used.size() != arguments.size()) {
+                throw fail("a printf argument the format does not use");
+            }
+            return out.toString();
+        }
+
+        /** An {@code array(...)} whose values are evaluated expressions or arrays; keys as {@link #array}. */
+        private Object evalArray(int depth) throws IOException {
+            if (depth >= MAX_DEPTH) {
+                throw fail("arrays nested deeper than " + MAX_DEPTH);
+            }
+            word("array");
+            token("(");
+            Map<String, Object> keyed = new LinkedHashMap<>();
+            List<Object> list = new ArrayList<>();
+            while (true) {
+                trivia();
+                if (at(")")) {
+                    pos++;
+                    break;
+                }
+                int start = pos;
+                Object item = atWord("array") ? evalArray(depth + 1) : expression();
+                trivia();
+                if (at("=>")) {
+                    if (!(item instanceof String key) || src.charAt(start) != '\'' || !list.isEmpty()) {
+                        pos = start;
+                        throw fail("an array key that is not a single-quoted string, or a mixed array");
+                    }
+                    if (integerLike(key) || keyed.containsKey(key)) {
+                        pos = start;
+                        throw fail("an integer-like or repeated array key");
+                    }
+                    pos += 2;
+                    trivia();
+                    keyed.put(key, atWord("array") ? evalArray(depth + 1) : expression());
+                } else if (!keyed.isEmpty()) {
+                    pos = start;
+                    throw fail("a mixed array");
+                } else {
+                    list.add(item);
+                }
+                trivia();
+                if (at(",")) {
+                    pos++;
+                } else if (!at(")")) {
+                    throw fail("unsupported PHP " + quote(peek()));
+                }
+            }
+            return keyed.isEmpty() ? list : keyed;
+        }
+
+        /** Any variable name, {@code $} included. */
+        private String anyVariable() throws IOException {
+            trivia();
+            int start = pos;
+            if (!at("$")) {
+                throw fail("expected a variable");
+            }
+            pos++;
+            while (pos < src.length() && identifier(src.charAt(pos))) {
+                pos++;
+            }
+            if (pos == start + 1) {
+                pos = start;
+                throw fail("expected a variable");
+            }
+            return src.substring(start, pos);
+        }
+
+        /** The word (identifier or variable) at the position, consumed; empty when none. */
+        private String identifier() throws IOException {
+            trivia();
+            int start = pos;
+            if (at("$")) {
+                pos++;
+            }
+            while (pos < src.length() && identifier(src.charAt(pos))) {
+                pos++;
+            }
+            if (pos == start) {
+                throw fail("unsupported PHP " + quote(peek()));
+            }
+            return src.substring(start, pos);
+        }
+
+        /** A few characters at the position, to name an unexpected token. */
+        private String peek() {
+            return src.substring(pos, Math.min(src.length(), pos + 12));
+        }
+
+        private static String quote(String token) {
+            return "'" + (token.length() > 40 ? token.substring(0, 40) + "..." : token) + "'";
         }
 
         private int unique(String anchor) throws IOException {
@@ -922,7 +1608,7 @@ public final class CoreAssetExtraction {
                     case '\r' -> out.append("\\r");
                     case '\t' -> out.append("\\t");
                     default -> {
-                        if (c < 0x20 || c == ' ' || c == ' ') {
+                        if (c < 0x20 || c == '\u2028' || c == '\u2029') {
                             out.append(String.format("\\u%04x", (int) c));
                         } else {
                             out.append(c);

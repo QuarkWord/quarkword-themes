@@ -22,6 +22,10 @@ A jar of WordPress 7.1.3's core block data, extracted at build time from the SHA
 - `data/playlist-templates.html`: the playlist templates WordPress prints, for en_US;
 - `data/style-handles.json`: the style handles WordPress registers for the core blocks, with their stylesheet paths;
 - `data/block-order.json`: the core block names in the order WordPress registers them;
+- `data/core-patterns.json`: the core block patterns WordPress registers while the theme supports
+  `core-block-patterns` (eleven), in its order: name, title, block types, categories and markup, in English;
+- `data/core-pattern-categories.json`: the core pattern categories (21), in WordPress's order, with their labels and
+  descriptions, in English;
 - `index.txt`: every other file of the tree, one path per line, sorted.
 
 The files under `wp-includes/` sit at the paths WordPress gives them, so the tree can later serve `/wp-includes/**`
@@ -50,7 +54,11 @@ terms for them; `META-INF/LICENSE` and `META-INF/NOTICE` travel in the jar.
 No WordPress file is committed here. The build downloads `wordpress-7.1.3.zip` and checks its SHA-256 (the parent
 POM's `wordpress.sha256`). Then `CoreAssetExtraction.java` (under `wp-core-assets/src/build/`), a single source file
 that uses the JDK only, reads the archive, checks its SHA-256 again and writes the tree. The extractor's readers of WordPress's three
-PHP data files accept only their literal grammar and stop the build on anything else. The extractor writes nothing
+PHP data files accept only their literal grammar and stop the build on anything else. The core patterns come from the
+one function of `wp-includes/block-patterns.php` that registers them, read in its exact shape, and each listed
+pattern file is evaluated by a closed evaluator (string literals, concatenation, arrays, and WordPress's translation
+and escaping calls in English); any other statement, call or construct stops the build. The rest of that file, which
+loads patterns from wordpress.org, is never read. The extractor writes nothing
 unless the SHA-256 of every file it produced equals the line of `wp-core-assets/wp-core-assets-7.1.3.sha256`, and the
 tests check the class path and the packaged jar against the same file.
 
