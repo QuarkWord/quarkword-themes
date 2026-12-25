@@ -53,19 +53,31 @@ terms for them; `META-INF/LICENSE` and `META-INF/NOTICE` travel in the jar.
 
 No WordPress file is committed here. The build downloads `wordpress-7.1.3.zip` and checks its SHA-256 (the parent
 POM's `wordpress.sha256`). Then `CoreAssetExtraction.java` (under `wp-core-assets/src/build/`), a single source file
-that uses the JDK only, reads the archive, checks its SHA-256 again and writes the tree. The extractor's readers of WordPress's three
-PHP data files accept only their literal grammar and stop the build on anything else. The core patterns come from the
-one function of `wp-includes/block-patterns.php` that registers them, read in its exact shape, and each listed
-pattern file is evaluated by a closed evaluator (string literals, concatenation, arrays, and WordPress's translation
-and escaping calls in English); any other statement, call or construct stops the build. The rest of that file, which
-loads patterns from wordpress.org, is never read. The extractor writes nothing
-unless the SHA-256 of every file it produced equals the line of `wp-core-assets/wp-core-assets-7.1.3.sha256`, and the
-tests check the class path and the packaged jar against the same file.
+that uses the JDK only, reads the archive, checks its SHA-256 again and writes the tree. The extractor's readers of
+WordPress's three PHP data files accept only their literal grammar and stop the build on anything else. The core
+patterns come from the one function of `wp-includes/block-patterns.php` that registers them, read in its exact shape,
+and each listed pattern file is evaluated by a closed evaluator (string literals, concatenation, arrays, and
+WordPress's translation and escaping calls in English); any other statement, call or construct stops the build. The
+rest of that file, which loads patterns from wordpress.org, is never read. The extractor writes nothing unless the
+SHA-256 of every file it produced equals the line of `wp-core-assets/wp-core-assets-7.1.3.sha256`, and the tests check
+the class path and the packaged jar against the same file.
 
 The extractor and the sums file are byte-identical copies of those of the QuarkWord repository's
 `testing/wp-core-blocks` module, whose tests compare the converted data with what WordPress itself returns. Change
 them there first and copy them here unchanged. The extractor keeps that repository's package line, and so the
 folders of its package, and its Apache-2.0 licence (see `NOTICE`).
+
+### The default theme conversion
+
+The same build also converts the release's default block theme, `wp-content/themes/twentytwentyfive/`, with the
+extractor's `--default-theme` mode: its style sheets, `theme.json`, screenshot, templates, template parts, style
+variations and assets are copied unchanged, and each pattern file becomes a markup file (its header comment kept as a
+comment, then the markup it prints, evaluated by the closed pattern evaluator, with the theme's URL as the token
+`{theme:templateUri}`). The theme's notices, build files and `functions.php` are left out, and any file or construct
+outside that shape stops the build. The conversion writes nothing unless every converted file's SHA-256 equals its
+line of `wp-core-assets/wp-default-theme-7.1.3.sha256`, a byte-identical copy of the QuarkWord repository's
+`testing/wp-default-theme` sums. Its output stays under `wp-core-assets/target/default-theme/` and is not packaged;
+QuarkWord's tests use the same conversion, built there into a test-only jar.
 
 ## Building
 

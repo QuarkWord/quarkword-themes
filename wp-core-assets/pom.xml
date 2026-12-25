@@ -27,6 +27,9 @@
     <automatic.module.name>org.quarkword.wpcoreassets</automatic.module.name>
     <!-- The expected SHA-256 of every extracted file; the QuarkWord repository's test data carries the same file. -->
     <wpcoreassets.sums>${project.basedir}/wp-core-assets-${wordpress.version}.sha256</wpcoreassets.sums>
+    <!-- The expected SHA-256 of every file of the converted default theme; the QuarkWord repository's
+         testing/wp-default-theme carries the same file. -->
+    <wpdefaulttheme.sums>${project.basedir}/wp-default-theme-${wordpress.version}.sha256</wpdefaulttheme.sums>
   </properties>
 
   <dependencies>
@@ -100,6 +103,29 @@
                 <argument>${wordpress.sha256}</argument>
                 <argument>${wpcoreassets.sums}</argument>
                 <argument>${project.build.outputDirectory}</argument>
+              </arguments>
+            </configuration>
+          </execution>
+          <!-- Converts the release's default theme with the same extractor and checks every converted file against its
+               sum, so that both repositories run the one conversion the QuarkWord tests compare with WordPress. The
+               output stays under target/default-theme/ and is not packaged. -->
+          <execution>
+            <id>convert-default-theme</id>
+            <phase>generate-resources</phase>
+            <goals>
+              <goal>exec</goal>
+            </goals>
+            <configuration>
+              <executable>${java.home}/bin/java</executable>
+              <arguments>
+                <argument>--source</argument>
+                <argument>21</argument>
+                <argument>${project.basedir}/src/build/org/quarkword/testing/wpcoreblocks/build/CoreAssetExtraction.java</argument>
+                <argument>--default-theme</argument>
+                <argument>${project.build.directory}/downloads/wordpress-${wordpress.version}.zip</argument>
+                <argument>${wordpress.sha256}</argument>
+                <argument>${wpdefaulttheme.sums}</argument>
+                <argument>${project.build.directory}/default-theme</argument>
               </arguments>
             </configuration>
           </execution>

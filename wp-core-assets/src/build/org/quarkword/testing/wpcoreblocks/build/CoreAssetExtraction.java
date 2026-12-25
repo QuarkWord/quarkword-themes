@@ -66,8 +66,8 @@ import java.util.zip.ZipInputStream;
  * <p>The archive's SHA-256 is checked before anything else. Only entries under {@code wordpress/wp-includes/} are
  * read; an absolute or {@code ..} entry name, more than {@value #MAX_ENTRIES} entries or more than 512 MB read fail.
  * The three PHP data sources are read by a fail-closed reader of their literal grammar: from a fixed anchor, only
- * single-quoted strings, {@code array(...)} with {@code =>}, {@code _x('text', 'context')}, comments and white space (for the social
- * services, the array's statement and then exactly the services filter call),
+ * single-quoted strings, {@code array(...)} with {@code =>}, {@code _x('text', 'context')}, comments and white space
+ * (for the social services, the array's statement and then exactly the services filter call),
  * and for the playlist templates the inline text between {@code ?>} and {@code <?php} (without the one newline that
  * directly follows {@code ?>}, as PHP drops it) and {@code printf(_x('format', 'context'), 'argument')}. The core
  * patterns come from the body of one function of {@code block-patterns.php}, read in its exact shape (the support
@@ -77,8 +77,14 @@ import java.util.zip.ZipInputStream;
  * {@link #evaluatePattern}, a closed evaluator. Anything else stops the extraction with the file and the offset.
  * Nothing is written unless every sum matches; the tree is built beside its final place and moved there whole.
  *
+ * <p>The release's default theme is converted on its own ({@link #convertDefaultTheme}): its files are copied under
+ * {@value #DEFAULT_THEME_ROOT} of the output directory and its pattern files become QuarkWord pattern files
+ * ({@link #convertPattern}), checked against a sums file of their own.
+ *
  * <p>Command line: {@code [--write-sums] <zip> <sha256> <sums> <outDir>}. With {@code --write-sums} the sums file is
- * written from this run instead of checked (the bootstrap of a new release).
+ * written from this run instead of checked (the bootstrap of a new release). {@code --default-theme} in place of
+ * {@code --write-sums} converts the default theme instead, and {@code --write-default-theme-sums} converts it and
+ * writes its sums file.
  */
 public final class CoreAssetExtraction {
 
@@ -113,6 +119,29 @@ public final class CoreAssetExtraction {
 
     /** What {@code get_template_directory_uri()} becomes in an evaluated pattern: the parent theme's URL, per site. */
     public static final String TEMPLATE_URI = "{theme:templateUri}";
+
+    /** The release's default theme, which {@link #convertDefaultTheme} converts. */
+    public static final String DEFAULT_THEME = "twentytwentyfive";
+
+    /** The folder of the converted theme under an output directory. */
+    public static final String DEFAULT_THEME_ROOT = "META-INF/quarkword/themes/" + DEFAULT_THEME;
+
+    static final String THEME_SOURCE = "wordpress/wp-content/themes/" + DEFAULT_THEME + "/";
+
+    /** The theme's root files that are copied unchanged. */
+    static final Set<String> THEME_FILES = Set.of("style.css", "style.min.css", "theme.json", "screenshot.png");
+
+    /** The theme's root files that are never converted: notices, build files and the PHP the declaration reads. */
+    static final Set<String> THEME_SKIPPED =
+            Set.of("readme.txt", "contributing.txt", "package.json", "package-lock.json", "functions.php");
+
+    /** The theme's folders whose files are copied unchanged, at any depth. */
+    static final Set<String> THEME_FOLDERS = Set.of("templates", "parts", "styles", "assets");
+
+    static final String THEME_PATTERNS = "patterns";
+
+    /** The furthest byte from a pattern file's start at which its header comment may end. */
+    static final int MAX_PATTERN_HEADER = 8192;
 
     /** The fields a core pattern file's array may hold, each a text or a list of texts. */
     static final Set<String> PATTERN_TEXTS = Set.of("title", "description", "content");
@@ -163,19 +192,23 @@ public final class CoreAssetExtraction {
     }
 
     static void run(String[] args) throws IOException {
-        boolean writeSums = args.length > 0 && args[0].equals("--write-sums");
-        int first = writeSums ? 1 : 0;
-        if (args.length - first != 4) {
-            throw new IllegalArgumentException("usage: [--write-sums] <zip> <sha256> <sums> <outDir>");
+        String mode = args.length > 0 && args[0].startsWith("--") ? args[0] : "";
+        int first = mode.isEmpty() ? 0 : 1;
+        if (args.length - first != 4
+                || !List.of("", "--write-sums", "--default-theme", "--write-default-theme-sums")
+                        .contains(mode)) {
+            throw new IllegalArgumentException("usage: [--write-sums | --default-theme | --write-default-theme-sums]"
+                    + " <zip> <sha256> <sums> <outDir>");
         }
         Path zip = Path.of(args[first]);
         String sha256 = args[first + 1];
         Path sums = Path.of(args[first + 2]);
         Path outDir = Path.of(args[first + 3]);
-        if (writeSums) {
-            writeSums(zip, sha256, sums, outDir);
-        } else {
-            extract(zip, sha256, sums, outDir);
+        switch (mode) {
+            case "--write-sums" -> writeSums(zip, sha256, sums, outDir);
+            case "--default-theme" -> convertDefaultTheme(zip, sha256, sums, outDir);
+            case "--write-default-theme-sums" -> writeDefaultThemeSums(zip, sha256, sums, outDir);
+            default -> extract(zip, sha256, sums, outDir);
         }
     }
 
@@ -190,28 +223,235 @@ public final class CoreAssetExtraction {
         if (!actual.equals(expected)) {
             throw new IOException(difference(expected, actual, expectedSums));
         }
-        write(outputs, outDir);
+        write(outputs, outDir, ROOT, true);
     }
 
     /** Extracts as {@link #extract} does, but writes {@code sumsFile} from this run instead of checking it. */
     public static void writeSums(Path zip, String sha256, Path sumsFile, Path outDir) throws IOException {
         Map<String, byte[]> outputs = build(zip, sha256);
-        write(outputs, outDir);
-        StringBuilder text = new StringBuilder();
-        text.append("# SHA-256 of every file CoreAssetExtraction writes for WordPress ")
-                .append(VERSION)
-                .append(", except ")
-                .append(INDEX)
-                .append('\n');
+        write(outputs, outDir, ROOT, true);
+        writeSumsFile(
+                sumsFile,
+                "# SHA-256 of every file CoreAssetExtraction writes for WordPress " + VERSION + ", except " + INDEX,
+                outputs);
+    }
+
+    private static void writeSumsFile(Path sumsFile, String header, Map<String, byte[]> outputs) throws IOException {
+        StringBuilder text = new StringBuilder(header).append('\n');
         sums(outputs)
                 .forEach((path, sum) ->
                         text.append(sum).append("  ").append(path).append('\n'));
         Files.writeString(sumsFile, text, StandardCharsets.US_ASCII);
     }
 
+    // ---- the default theme ----------------------------------------------------------------------------------------
+
+    /**
+     * Converts the archive's {@code wp-content/themes/twentytwentyfive/} into {@code outDir/}{@value
+     * #DEFAULT_THEME_ROOT}{@code /} and writes nothing unless the archive's SHA-256 is {@code sha256} and every
+     * output's SHA-256 equals its line of {@code expectedSums}. Copies {@code style.css}, {@code style.min.css},
+     * {@code theme.json}, {@code screenshot.png} and every file under {@code templates/}, {@code parts/},
+     * {@code styles/} and {@code assets/} unchanged; converts each {@code patterns/*.php} ({@link #convertPattern});
+     * skips {@code readme.txt}, {@code contributing.txt}, {@code package.json}, {@code package-lock.json} and
+     * {@code functions.php}; any other root file or folder, or any other file in {@code patterns/}, stops the run.
+     */
+    public static void convertDefaultTheme(Path zip, String sha256, Path expectedSums, Path outDir) throws IOException {
+        Map<String, String> expected = parseSums(expectedSums);
+        Map<String, byte[]> outputs = buildDefaultTheme(zip, sha256);
+        Map<String, String> actual = sums(outputs);
+        if (!actual.equals(expected)) {
+            throw new IOException(difference(expected, actual, expectedSums));
+        }
+        write(outputs, outDir, DEFAULT_THEME_ROOT, false);
+    }
+
+    /**
+     * Converts as {@link #convertDefaultTheme} does, but writes {@code sumsFile} from this run instead of checking it.
+     */
+    public static void writeDefaultThemeSums(Path zip, String sha256, Path sumsFile, Path outDir) throws IOException {
+        Map<String, byte[]> outputs = buildDefaultTheme(zip, sha256);
+        write(outputs, outDir, DEFAULT_THEME_ROOT, false);
+        writeSumsFile(
+                sumsFile,
+                "# SHA-256 of every file CoreAssetExtraction writes for the default theme of WordPress " + VERSION
+                        + ", relative to " + DEFAULT_THEME_ROOT,
+                outputs);
+    }
+
+    /** One converted pattern: its file name in {@code patterns/} and its text. */
+    public record ConvertedPattern(String fileName, String text) {}
+
+    /**
+     * Converts a theme's pattern file: {@code patterns/<stem>.php} becomes {@code <stem>.html}, or
+     * {@code <stem>.qute.html} when the evaluated body holds {@value #TEMPLATE_URI}. The file is the leading header
+     * comment, a line feed, then {@link #evaluatePattern}'s text. The header comment is the text between the file's
+     * first {@code /**} (right after {@code <?php} and white space) and the {@code *}{@code /} that ends it, unchanged,
+     * wrapped as an HTML comment ({@code .html}) or a Qute comment ({@code .qute.html}). Stops (an {@code IOException}
+     * naming the file and the token) on: a file not opening with that comment; a header text holding {@code -->},
+     * {@code --!>}, <code>&#123;!</code> or <code>!&#125;</code>, or opening with {@code >} or {@code ->}; a header
+     * comment ending past {@value #MAX_PATTERN_HEADER} bytes from the file start; a {@code .qute.html} body holding an
+     * opening brace not followed by a double quote or a closing brace, other than at the start of
+     * {@value #TEMPLATE_URI}; a file that returns a value instead of printing; anything {@link #evaluatePattern}
+     * refuses.
+     */
+    public static ConvertedPattern convertPattern(String file, String src) throws IOException {
+        String name = file.substring(file.lastIndexOf('/') + 1);
+        if (!name.endsWith(".php")) {
+            throw new IOException(file + ": a pattern file name must end with .php");
+        }
+        String stem = name.substring(0, name.length() - ".php".length());
+        int open = 5;
+        if (!src.startsWith("<?php")) {
+            throw new IOException(file + ": the file does not open with <?php");
+        }
+        while (open < src.length() && Php.space(src.charAt(open))) {
+            open++;
+        }
+        if (open == 5 || !src.startsWith("/**", open)) {
+            throw new IOException(file + ": the file does not open with <?php and a /** header comment");
+        }
+        int start = open + 3;
+        int end = src.indexOf("*/", start);
+        if (end < 0 || utf8(src.substring(0, end + 2)).length > MAX_PATTERN_HEADER) {
+            throw new IOException(
+                    file + ": the header comment does not end within the first " + MAX_PATTERN_HEADER + " bytes");
+        }
+        String header = src.substring(start, end);
+        if (header.startsWith(">") || header.startsWith("->")) {
+            throw new IOException(file + ": the header comment opens with '" + (header.startsWith("->") ? "->" : ">")
+                    + "', which would end an HTML comment at offset " + start);
+        }
+        for (String token : List.of("-->", "--!>", "{!", "!}")) {
+            if (header.contains(token)) {
+                throw new IOException(file + ": the header comment holds '" + token + "' at offset "
+                        + (start + header.indexOf(token)));
+            }
+        }
+        Object evaluated = Php.evaluatePattern(file, src);
+        if (!(evaluated instanceof String body)) {
+            throw new IOException(file + ": the pattern file returns a value instead of printing its markup");
+        }
+        if (!body.contains(TEMPLATE_URI)) {
+            return new ConvertedPattern(stem + ".html", "<!--" + header + "-->\n" + body);
+        }
+        for (int at = body.indexOf('{'); at >= 0; at = body.indexOf('{', at + 1)) {
+            boolean plain = at + 1 < body.length() && (body.charAt(at + 1) == '"' || body.charAt(at + 1) == '}');
+            if (!plain && !body.startsWith(TEMPLATE_URI, at)) {
+                int close = body.indexOf('}', at);
+                String token = body.substring(at, close < 0 ? body.length() : close + 1);
+                throw new IOException(file + ": the evaluated markup holds the Qute expression " + Php.quote(token)
+                        + ", which a pattern holding the theme URL token cannot print as text");
+            }
+        }
+        return new ConvertedPattern(stem + ".qute.html", "{!" + header + "!}\n" + body);
+    }
+
+    static Map<String, byte[]> buildDefaultTheme(Path zip, String sha256) throws IOException {
+        checkArchive(zip, sha256);
+        Map<String, byte[]> outputs = new TreeMap<>();
+        int entries = 0;
+        long bytes = 0;
+        byte[] buffer = new byte[64 * 1024];
+        Set<String> seen = new HashSet<>();
+        try (ZipInputStream in = new ZipInputStream(Files.newInputStream(zip))) {
+            for (ZipEntry entry = in.getNextEntry(); entry != null; entry = in.getNextEntry()) {
+                if (++entries > MAX_ENTRIES) {
+                    throw new IOException("the archive " + zip + " holds more than " + MAX_ENTRIES + " entries");
+                }
+                String name = entry.getName();
+                checkName(zip, name);
+                if (!name.startsWith(THEME_SOURCE)) {
+                    continue;
+                }
+                String relative = name.substring(THEME_SOURCE.length());
+                if (relative.isEmpty()) {
+                    continue;
+                }
+                if (!seen.add(relative)) {
+                    throw new IOException("the archive " + zip + " holds " + name + " twice");
+                }
+                String kind = themeEntryKind(relative, entry.isDirectory());
+                if (kind.equals("folder") || kind.equals("skipped")) {
+                    continue;
+                }
+                ByteArrayOutputStream content = new ByteArrayOutputStream();
+                for (int n = in.read(buffer); n >= 0; n = in.read(buffer)) {
+                    bytes += n;
+                    if (bytes > MAX_BYTES) {
+                        throw new IOException("the archive " + zip + " holds more than " + MAX_BYTES + " bytes under "
+                                + THEME_SOURCE);
+                    }
+                    content.write(buffer, 0, n);
+                }
+                if (kind.equals("copied")) {
+                    outputs.put(relative, content.toByteArray());
+                } else {
+                    // pattern names are plain and unique, so no two files convert to one name
+                    ConvertedPattern pattern = convertPattern(name, decode(name, content.toByteArray()));
+                    outputs.put(THEME_PATTERNS + "/" + pattern.fileName(), utf8(pattern.text()));
+                }
+            }
+        }
+        if (!outputs.containsKey("style.css")) {
+            throw new IOException("the archive " + zip + " holds no " + THEME_SOURCE + "style.css");
+        }
+        return outputs;
+    }
+
+    /**
+     * What becomes of a theme entry: {@code copied}, {@code pattern}, {@code skipped} or {@code folder} (a folder entry
+     * the run accepts); anything else stops the run, naming the entry.
+     */
+    private static String themeEntryKind(String relative, boolean directory) throws IOException {
+        String path = directory && relative.endsWith("/") ? relative.substring(0, relative.length() - 1) : relative;
+        int slash = path.indexOf('/');
+        String root = slash < 0 ? path : path.substring(0, slash);
+        if (directory) {
+            if (THEME_FOLDERS.contains(root) || (root.equals(THEME_PATTERNS) && slash < 0)) {
+                return "folder";
+            }
+        } else if (slash < 0) {
+            if (THEME_FILES.contains(path)) {
+                return "copied";
+            }
+            if (THEME_SKIPPED.contains(path)) {
+                return "skipped";
+            }
+        } else if (THEME_FOLDERS.contains(root)) {
+            return "copied";
+        } else if (root.equals(THEME_PATTERNS) && path.indexOf('/', slash + 1) < 0 && plainPatternName(path)) {
+            return "pattern";
+        }
+        throw new IOException("the default theme holds " + THEME_SOURCE + relative
+                + ", which is not a file or folder the conversion knows");
+    }
+
+    /** Whether {@code patterns/<name>.php} has a name of lower-case letters, digits and dashes. */
+    private static boolean plainPatternName(String path) {
+        String file = path.substring(THEME_PATTERNS.length() + 1);
+        if (!file.endsWith(".php") || file.length() == ".php".length()) {
+            return false;
+        }
+        for (int i = 0; i < file.length() - ".php".length(); i++) {
+            char c = file.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // ---- reading the archive --------------------------------------------------------------------------------------
 
     static Map<String, byte[]> build(Path zip, String sha256) throws IOException {
+        checkArchive(zip, sha256);
+        Map<String, byte[]> sources = new TreeMap<>();
+        Set<String> present = new HashSet<>();
+        read(zip, sources, present);
+        return outputs(sources, present);
+    }
+
+    private static void checkArchive(Path zip, String sha256) throws IOException {
         if (sha256 == null || sha256.length() != 64 || !lowerHex(sha256)) {
             throw new IOException("the expected SHA-256 must be 64 lower-case hex digits");
         }
@@ -219,10 +459,6 @@ public final class CoreAssetExtraction {
         if (!actual.equals(sha256)) {
             throw new IOException("SHA-256 mismatch for " + zip + ": expected " + sha256 + ", got " + actual);
         }
-        Map<String, byte[]> sources = new TreeMap<>();
-        Set<String> present = new HashSet<>();
-        read(zip, sources, present);
-        return outputs(sources, present);
     }
 
     private static void read(Path zip, Map<String, byte[]> sources, Set<String> present) throws IOException {
@@ -465,6 +701,10 @@ public final class CoreAssetExtraction {
         if (bytes == null) {
             throw new IOException("the archive holds no " + SOURCE + relative);
         }
+        return decode(SOURCE + relative, bytes);
+    }
+
+    private static String decode(String name, byte[] bytes) throws IOException {
         try {
             return StandardCharsets.UTF_8
                     .newDecoder()
@@ -473,7 +713,7 @@ public final class CoreAssetExtraction {
                     .decode(ByteBuffer.wrap(bytes))
                     .toString();
         } catch (CharacterCodingException e) {
-            throw new IOException(SOURCE + relative + " is not UTF-8", e);
+            throw new IOException(name + " is not UTF-8", e);
         }
     }
 
@@ -528,15 +768,19 @@ public final class CoreAssetExtraction {
                 + String.join(", ", lines.subList(0, shown)) + (shown < lines.size() ? ", ..." : "");
     }
 
-    private static void write(Map<String, byte[]> outputs, Path outDir) throws IOException {
+    /**
+     * Writes {@code outputs} under {@code root} of {@code outDir}, with {@link #INDEX} when {@code index} is set: the
+     * tree is built beside its final place and moved there whole.
+     */
+    private static void write(Map<String, byte[]> outputs, Path outDir, String root, boolean index) throws IOException {
         Path base = outDir.toAbsolutePath().normalize();
         Path target = base;
-        for (String segment : ROOT.split("/")) {
+        for (String segment : root.split("/")) {
             target = target.resolve(segment);
         }
-        Path staging = target.resolveSibling(VERSION + ".partial");
+        Path staging = target.resolveSibling(target.getFileName() + ".partial");
         deleteTree(staging);
-        StringBuilder index = new StringBuilder();
+        StringBuilder list = new StringBuilder();
         for (Map.Entry<String, byte[]> output : outputs.entrySet()) {
             Path file = staging.resolve(output.getKey()).normalize();
             if (!file.startsWith(staging)) {
@@ -544,9 +788,11 @@ public final class CoreAssetExtraction {
             }
             Files.createDirectories(file.getParent());
             Files.write(file, output.getValue());
-            index.append(output.getKey()).append('\n');
+            list.append(output.getKey()).append('\n');
         }
-        Files.writeString(staging.resolve(INDEX), index, StandardCharsets.UTF_8);
+        if (index) {
+            Files.writeString(staging.resolve(INDEX), list, StandardCharsets.UTF_8);
+        }
         deleteTree(target);
         try {
             Files.move(staging, target, StandardCopyOption.ATOMIC_MOVE);
