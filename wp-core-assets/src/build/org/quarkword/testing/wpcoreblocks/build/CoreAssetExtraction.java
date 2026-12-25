@@ -17,9 +17,11 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -78,8 +80,9 @@ import java.util.zip.ZipInputStream;
  * Nothing is written unless every sum matches; the tree is built beside its final place and moved there whole.
  *
  * <p>The release's default theme is converted on its own ({@link #convertDefaultTheme}): its files are copied under
- * {@value #DEFAULT_THEME_ROOT} of the output directory and its pattern files become QuarkWord pattern files
- * ({@link #convertPattern}), checked against a sums file of their own.
+ * {@value #DEFAULT_THEME_ROOT} of the output directory, its pattern files become QuarkWord pattern files
+ * ({@link #convertPattern}) and its {@code functions.php}, read as data, its theme declaration
+ * ({@link #defaultThemeDeclaration}), checked against a sums file of their own.
  *
  * <p>Command line: {@code [--write-sums] <zip> <sha256> <sums> <outDir>}. With {@code --write-sums} the sums file is
  * written from this run instead of checked (the bootstrap of a new release). {@code --default-theme} in place of
@@ -131,9 +134,28 @@ public final class CoreAssetExtraction {
     /** The theme's root files that are copied unchanged. */
     static final Set<String> THEME_FILES = Set.of("style.css", "style.min.css", "theme.json", "screenshot.png");
 
-    /** The theme's root files that are never converted: notices, build files and the PHP the declaration reads. */
+    /** The theme's root files that are never converted: notices and build files. */
     static final Set<String> THEME_SKIPPED =
-            Set.of("readme.txt", "contributing.txt", "package.json", "package-lock.json", "functions.php");
+            Set.of("readme.txt", "contributing.txt", "package.json", "package-lock.json");
+
+    /** The theme's PHP file that {@link #defaultThemeDeclaration} reads; it is never copied. */
+    static final String FUNCTIONS = "functions.php";
+
+    /** The theme declaration the conversion writes from {@value #FUNCTIONS}. */
+    public static final String DECLARATION = "quarkword-theme.json";
+
+    /** The binding source QuarkWord provides for the default theme: its callback's body is never read. */
+    static final String FORMAT_SOURCE = "twentytwentyfive/format";
+
+    /** The calls each hook of the default theme's functions may hold. */
+    static final Map<String, Set<String>> HOOK_CALLS = Map.of(
+            "after_setup_theme", Set.of("add_theme_support", "add_editor_style"),
+            "wp_enqueue_scripts", Set.of("wp_enqueue_style", "wp_style_add_data"),
+            "init",
+                    Set.of(
+                            "register_block_style",
+                            "register_block_pattern_category",
+                            "register_block_bindings_source"));
 
     /** The theme's folders whose files are copied unchanged, at any depth. */
     static final Set<String> THEME_FOLDERS = Set.of("templates", "parts", "styles", "assets");
@@ -252,8 +274,10 @@ public final class CoreAssetExtraction {
      * output's SHA-256 equals its line of {@code expectedSums}. Copies {@code style.css}, {@code style.min.css},
      * {@code theme.json}, {@code screenshot.png} and every file under {@code templates/}, {@code parts/},
      * {@code styles/} and {@code assets/} unchanged; converts each {@code patterns/*.php} ({@link #convertPattern});
-     * skips {@code readme.txt}, {@code contributing.txt}, {@code package.json}, {@code package-lock.json} and
-     * {@code functions.php}; any other root file or folder, or any other file in {@code patterns/}, stops the run.
+     * reads {@code functions.php} into {@value #DECLARATION} ({@link #defaultThemeDeclaration}), its style and editor
+     * style files being files of the converted theme; skips {@code readme.txt}, {@code contributing.txt},
+     * {@code package.json} and {@code package-lock.json}; a theme without {@code style.css} or {@code functions.php},
+     * any other root file or folder, or any other file in {@code patterns/}, stops the run.
      */
     public static void convertDefaultTheme(Path zip, String sha256, Path expectedSums, Path outDir) throws IOException {
         Map<String, String> expected = parseSums(expectedSums);
@@ -346,6 +370,41 @@ public final class CoreAssetExtraction {
         return new ConvertedPattern(stem + ".qute.html", "{!" + header + "!}\n" + body);
     }
 
+    /**
+     * The {@value #DECLARATION} of the default theme, from its {@code functions.php} read as data in its recorded
+     * shape, never run: {@code <?php}, comments, then statements of the form
+     * {@code if ( ! function_exists( 'N' ) ) : function N() { BODY } endif;}, each followed by
+     * {@code add_action( '<hook>', 'N' );} except the functions a binding source names as its
+     * {@code get_value_callback}, whose body is not read; no closing {@code ?>}. A hooked body holds only the calls of
+     * its hook, with literal arguments (single-quoted texts, {@code array(...)} of them, {@code __} and {@code _x} in
+     * English):
+     *
+     * <ul>
+     *   <li>{@code after_setup_theme}: {@code add_theme_support( 'post-formats', array( <texts> ) )} gives a
+     *       {@code supports} call; {@code add_editor_style( '<file>' )} an {@code editorStyles} entry;
+     *   <li>{@code wp_enqueue_scripts}: {@code $suffix = SCRIPT_DEBUG ? '<a>' : '<b>';} ({@code SCRIPT_DEBUG} false, so
+     *       {@code <b>}), {@code $src = <texts and $suffix joined by .>;},
+     *       {@code wp_enqueue_style( '<handle>', get_parent_theme_file_uri( <file> ), array(), wp_get_theme()->get(
+     *       'Version' ) )} gives a {@code styles} entry without {@code ver} (the active theme's version) and
+     *       {@code wp_style_add_data( '<handle>', 'path', get_parent_theme_file_path( <the same file> ) )} its
+     *       {@code path};
+     *   <li>{@code init}: {@code register_block_style( '<block>', array( 'name', 'label'[, 'inline_style'] ) )} a
+     *       {@code blockStyles} entry, {@code register_block_pattern_category( '<name>', array( 'label'[,
+     *       'description'] ) )} a {@code patternCategories} entry, and {@code register_block_bindings_source(
+     *       '<name>', array( 'label', 'get_value_callback' ) )}, for a source QuarkWord provides
+     *       ({@value #FORMAT_SOURCE}), a {@code bindingSources} entry.
+     * </ul>
+     *
+     * <p>A file named by a style or an editor style is a relative path of the theme without {@code ..}, not a PHP file.
+     * Anything else (another statement, call, hook, variable or argument, a function never hooked that no binding
+     * source names) stops, naming the file and the token. The keys are written in this order: {@code version},
+     * {@code supports}, {@code editorStyles}, {@code styles}, {@code blockStyles}, {@code patternCategories},
+     * {@code bindingSources}, each list in call order, as JSON with one line feed at the end.
+     */
+    public static String defaultThemeDeclaration(String functionsPhp) throws IOException {
+        return Php.declaration(THEME_SOURCE + FUNCTIONS, functionsPhp, null);
+    }
+
     static Map<String, byte[]> buildDefaultTheme(Path zip, String sha256) throws IOException {
         checkArchive(zip, sha256);
         Map<String, byte[]> outputs = new TreeMap<>();
@@ -353,6 +412,7 @@ public final class CoreAssetExtraction {
         long bytes = 0;
         byte[] buffer = new byte[64 * 1024];
         Set<String> seen = new HashSet<>();
+        String functions = null;
         try (ZipInputStream in = new ZipInputStream(Files.newInputStream(zip))) {
             for (ZipEntry entry = in.getNextEntry(); entry != null; entry = in.getNextEntry()) {
                 if (++entries > MAX_ENTRIES) {
@@ -385,6 +445,8 @@ public final class CoreAssetExtraction {
                 }
                 if (kind.equals("copied")) {
                     outputs.put(relative, content.toByteArray());
+                } else if (kind.equals("functions")) {
+                    functions = decode(name, content.toByteArray());
                 } else {
                     // pattern names are plain and unique, so no two files convert to one name
                     ConvertedPattern pattern = convertPattern(name, decode(name, content.toByteArray()));
@@ -395,12 +457,16 @@ public final class CoreAssetExtraction {
         if (!outputs.containsKey("style.css")) {
             throw new IOException("the archive " + zip + " holds no " + THEME_SOURCE + "style.css");
         }
+        if (functions == null) {
+            throw new IOException("the archive " + zip + " holds no " + THEME_SOURCE + FUNCTIONS);
+        }
+        outputs.put(DECLARATION, utf8(Php.declaration(THEME_SOURCE + FUNCTIONS, functions, outputs.keySet())));
         return outputs;
     }
 
     /**
-     * What becomes of a theme entry: {@code copied}, {@code pattern}, {@code skipped} or {@code folder} (a folder entry
-     * the run accepts); anything else stops the run, naming the entry.
+     * What becomes of a theme entry: {@code copied}, {@code pattern}, {@code functions}, {@code skipped} or
+     * {@code folder} (a folder entry the run accepts); anything else stops the run, naming the entry.
      */
     private static String themeEntryKind(String relative, boolean directory) throws IOException {
         String path = directory && relative.endsWith("/") ? relative.substring(0, relative.length() - 1) : relative;
@@ -416,6 +482,9 @@ public final class CoreAssetExtraction {
             }
             if (THEME_SKIPPED.contains(path)) {
                 return "skipped";
+            }
+            if (path.equals(FUNCTIONS)) {
+                return "functions";
             }
         } else if (THEME_FOLDERS.contains(root)) {
             return "copied";
@@ -1083,6 +1152,467 @@ public final class CoreAssetExtraction {
                 patterns.add((String) name);
             }
             return new Registration(List.copyOf(patterns), new ArrayList<>(categories.values()));
+        }
+
+        /**
+         * See {@link CoreAssetExtraction#defaultThemeDeclaration}; {@code themeFiles}, when given, are the converted
+         * theme's files, which a style or editor style must name.
+         */
+        static String declaration(String file, String src, Set<String> themeFiles) throws IOException {
+            Php php = new Php(file, src);
+            if (!src.startsWith("<?php") || src.length() == 5 || !space(src.charAt(5))) {
+                throw php.fail("the file does not open with <?php");
+            }
+            php.pos = 5;
+            Declaration declaration = new Declaration(themeFiles);
+            Set<String> defined = new HashSet<>();
+            Set<String> unhooked = new LinkedHashSet<>();
+            while (true) {
+                php.trivia();
+                if (php.pos == src.length()) {
+                    break;
+                }
+                if (!php.atWord("if")) {
+                    throw php.fail("unsupported PHP " + quote(php.peek()));
+                }
+                php.word("if");
+                php.token("(");
+                php.token("!");
+                php.word("function_exists");
+                php.token("(");
+                php.trivia();
+                int guard = php.pos;
+                String name = php.quoted();
+                php.token(")");
+                php.token(")");
+                php.token(":");
+                if (!defined.add(name)) {
+                    php.pos = guard;
+                    throw php.fail("the function " + quote(name) + " is guarded twice");
+                }
+                php.word("function");
+                php.trivia();
+                int at = php.pos;
+                String function = php.identifier();
+                if (!function.equals(name)) {
+                    php.pos = at;
+                    throw php.fail("the guard names " + quote(name) + " but the function is " + quote(function));
+                }
+                php.token("(");
+                php.token(")");
+                php.token("{");
+                int body = php.pos;
+                int close = php.skipBody();
+                php.word("endif");
+                php.token(";");
+                php.trivia();
+                if (!php.atWord("add_action")) {
+                    unhooked.add(name);
+                    continue;
+                }
+                php.word("add_action");
+                php.token("(");
+                php.trivia();
+                int hookAt = php.pos;
+                String hook = php.quoted();
+                php.token(",");
+                php.trivia();
+                int callbackAt = php.pos;
+                String hooked = php.quoted();
+                php.token(")");
+                php.token(";");
+                int after = php.pos;
+                if (!HOOK_CALLS.containsKey(hook)) {
+                    php.pos = hookAt;
+                    throw php.fail("a hook outside the recorded shape " + quote(hook));
+                }
+                if (!hooked.equals(name)) {
+                    php.pos = callbackAt;
+                    throw php.fail("add_action names " + quote(hooked) + " after the function " + quote(name));
+                }
+                php.pos = body;
+                php.body(hook, close, declaration);
+                php.pos = after;
+            }
+            for (Map.Entry<String, String> source : declaration.callbacks.entrySet()) {
+                if (!unhooked.remove(source.getValue())) {
+                    throw new IOException(file + ": the binding source " + quote(source.getKey())
+                            + " names the callback " + quote(source.getValue())
+                            + ", which is not a guarded function of the file without a hook");
+                }
+            }
+            if (!unhooked.isEmpty()) {
+                throw new IOException(file + ": the guarded function "
+                        + quote(unhooked.iterator().next()) + " is never hooked and no binding source names it");
+            }
+            return Json.write(declaration.json());
+        }
+
+        /** What the hooked functions register, in call order. */
+        private static final class Declaration {
+
+            final Set<String> themeFiles;
+            final List<Object> supports = new ArrayList<>();
+            final List<Object> editorStyles = new ArrayList<>();
+            final Map<String, Map<String, Object>> styles = new LinkedHashMap<>();
+            final List<Object> blockStyles = new ArrayList<>();
+            final List<Object> categories = new ArrayList<>();
+            final Map<String, String> callbacks = new LinkedHashMap<>();
+
+            Declaration(Set<String> themeFiles) {
+                this.themeFiles = themeFiles;
+            }
+
+            Map<String, Object> json() {
+                Map<String, Object> json = new LinkedHashMap<>();
+                json.put("version", 1);
+                json.put("supports", supports);
+                json.put("editorStyles", editorStyles);
+                json.put("styles", new ArrayList<>(styles.values()));
+                json.put("blockStyles", blockStyles);
+                json.put("patternCategories", categories);
+                json.put("bindingSources", new ArrayList<>(callbacks.keySet()));
+                return json;
+            }
+        }
+
+        /**
+         * The end of a function body that starts at the position (after its opening brace): the offset of its
+         * closing brace; the position is left after it. Texts and comments are passed over; a heredoc, a closing tag,
+         * a backtick or an attribute stops.
+         */
+        private int skipBody() throws IOException {
+            int depth = 1;
+            while (pos < src.length()) {
+                char c = src.charAt(pos);
+                if (c == '\'' || c == '"') {
+                    int start = pos;
+                    pos++;
+                    while (pos < src.length() && src.charAt(pos) != c) {
+                        pos += src.charAt(pos) == '\\' ? 2 : 1;
+                    }
+                    if (pos >= src.length()) {
+                        pos = start;
+                        throw fail("an unterminated string");
+                    }
+                    pos++;
+                } else if (src.startsWith("//", pos) || (c == '#' && !src.startsWith("#[", pos))) {
+                    while (pos < src.length() && src.charAt(pos) != '\n' && src.charAt(pos) != '\r') {
+                        if (src.startsWith("?>", pos)) {
+                            throw fail("a closing tag inside a line comment");
+                        }
+                        pos++;
+                    }
+                } else if (src.startsWith("/*", pos)) {
+                    int end = src.indexOf("*/", pos + 2);
+                    if (end < 0) {
+                        throw fail("an unterminated comment");
+                    }
+                    pos = end + 2;
+                } else if (src.startsWith("<<<", pos) || src.startsWith("?>", pos) || c == '`' || c == '#') {
+                    throw fail("unsupported PHP " + quote(peek()));
+                } else {
+                    if (c == '{') {
+                        depth++;
+                    } else if (c == '}' && --depth == 0) {
+                        pos++;
+                        return pos - 1;
+                    }
+                    pos++;
+                }
+            }
+            throw fail("a function body that does not end");
+        }
+
+        /** The statements of a hooked function's body, from the position to its closing brace at {@code close}. */
+        private void body(String hook, int close, Declaration declaration) throws IOException {
+            Map<String, String> variables = new HashMap<>();
+            int statements = 0;
+            while (true) {
+                trivia();
+                if (pos == close) {
+                    break;
+                }
+                int start = pos;
+                String name = identifier();
+                if (name.startsWith("$")) {
+                    if (!hook.equals("wp_enqueue_scripts")
+                            || !(name.equals("$suffix") || name.equals("$src"))
+                            || variables.containsKey(name)) {
+                        pos = start;
+                        throw fail("a variable outside the recorded shape " + quote(peek()));
+                    }
+                    token("=");
+                    variables.put(name, name.equals("$suffix") ? debugSuffix() : path(variables));
+                } else if (!HOOK_CALLS.get(hook).contains(name)) {
+                    pos = start;
+                    throw fail("a call outside the recorded shape of the " + hook + " hook " + quote(name));
+                } else {
+                    token("(");
+                    call(name, variables, declaration);
+                    token(")");
+                }
+                token(";");
+                statements++;
+                if (pos > close) {
+                    pos = start;
+                    throw fail("a statement past the end of the function");
+                }
+            }
+            if (statements == 0) {
+                throw fail("a hooked function that registers nothing");
+            }
+        }
+
+        /** The arguments of one call of the recorded shape, up to its closing parenthesis. */
+        private void call(String name, Map<String, String> variables, Declaration declaration) throws IOException {
+            switch (name) {
+                case "add_theme_support" -> {
+                    trivia();
+                    int at = pos;
+                    String feature = quoted();
+                    if (!feature.equals("post-formats")) {
+                        pos = at;
+                        throw fail("a theme support outside the recorded shape " + quote(feature));
+                    }
+                    token(",");
+                    trivia();
+                    if (!atWord("array")) {
+                        throw fail("unsupported PHP " + quote(peek()));
+                    }
+                    at = pos;
+                    Object formats = array(0);
+                    if (!(formats instanceof List<?> list) || !list.stream().allMatch(String.class::isInstance)) {
+                        pos = at;
+                        throw fail("post formats that are not a list of texts " + quote(peek()));
+                    }
+                    declaration.supports.add(List.of(feature, formats));
+                }
+                case "add_editor_style" -> declaration.editorStyles.add(themeFile(quoted(), declaration));
+                case "wp_enqueue_style" -> {
+                    trivia();
+                    int at = pos;
+                    String handle = quoted();
+                    if (declaration.styles.containsKey(handle)) {
+                        pos = at;
+                        throw fail("the style " + quote(handle) + " is enqueued twice");
+                    }
+                    token(",");
+                    word("get_parent_theme_file_uri");
+                    token("(");
+                    String file = path(variables);
+                    token(")");
+                    token(",");
+                    word("array");
+                    token("(");
+                    trivia();
+                    if (!at(")")) {
+                        throw fail("style dependencies outside the recorded shape " + quote(peek()));
+                    }
+                    token(")");
+                    token(",");
+                    trivia();
+                    if (!atWord("wp_get_theme")) {
+                        throw fail("a style version other than the active theme's " + quote(peek()));
+                    }
+                    word("wp_get_theme");
+                    token("(");
+                    token(")");
+                    token("->");
+                    word("get");
+                    token("(");
+                    string("Version");
+                    token(")");
+                    Map<String, Object> style = new LinkedHashMap<>();
+                    style.put("handle", handle);
+                    style.put("src", themeFile(file, declaration));
+                    declaration.styles.put(handle, style);
+                }
+                case "wp_style_add_data" -> {
+                    trivia();
+                    int at = pos;
+                    String handle = quoted();
+                    Map<String, Object> style = declaration.styles.get(handle);
+                    if (style == null) {
+                        pos = at;
+                        throw fail("style data of a handle never enqueued " + quote(handle));
+                    }
+                    token(",");
+                    trivia();
+                    at = pos;
+                    String key = quoted();
+                    if (!key.equals("path")) {
+                        pos = at;
+                        throw fail("a style data key other than 'path' " + quote(key));
+                    }
+                    token(",");
+                    word("get_parent_theme_file_path");
+                    token("(");
+                    trivia();
+                    at = pos;
+                    String file = path(variables);
+                    token(")");
+                    if (!file.equals(style.get("src"))) {
+                        pos = at;
+                        throw fail("a file to inline other than the style's own " + quote(file));
+                    }
+                    style.put("path", true);
+                }
+                case "register_block_style" -> {
+                    String block = quoted();
+                    token(",");
+                    Map<String, Object> options = options(Set.of("name", "label"), Set.of("inline_style"));
+                    Map<String, Object> style = new LinkedHashMap<>();
+                    style.put("block", block);
+                    style.put("name", options.get("name"));
+                    style.put("label", options.get("label"));
+                    if (options.containsKey("inline_style")) {
+                        style.put("inlineStyle", options.get("inline_style"));
+                    }
+                    declaration.blockStyles.add(style);
+                }
+                case "register_block_pattern_category" -> {
+                    String category = quoted();
+                    token(",");
+                    Map<String, Object> options = options(Set.of("label"), Set.of("description"));
+                    Map<String, Object> entry = new LinkedHashMap<>();
+                    entry.put("name", category);
+                    entry.put("label", options.get("label"));
+                    if (options.containsKey("description")) {
+                        entry.put("description", options.get("description"));
+                    }
+                    declaration.categories.add(entry);
+                }
+                case "register_block_bindings_source" -> {
+                    trivia();
+                    int at = pos;
+                    String source = quoted();
+                    if (!source.equals(FORMAT_SOURCE) || declaration.callbacks.containsKey(source)) {
+                        pos = at;
+                        throw fail("a binding source QuarkWord does not provide, or registered twice " + quote(source));
+                    }
+                    token(",");
+                    Map<String, Object> options = options(Set.of("label", "get_value_callback"), Set.of());
+                    declaration.callbacks.put(source, (String) options.get("get_value_callback"));
+                }
+                default -> throw new IllegalStateException(name);
+            }
+            trivia();
+            if (at(",")) {
+                pos++;
+            }
+        }
+
+        /** {@code SCRIPT_DEBUG ? '<a>' : '<b>'}: {@code <b>}, as {@code SCRIPT_DEBUG} is false. */
+        private String debugSuffix() throws IOException {
+            trivia();
+            if (!atWord("SCRIPT_DEBUG")) {
+                throw fail("a suffix other than SCRIPT_DEBUG's " + quote(peek()));
+            }
+            word("SCRIPT_DEBUG");
+            token("?");
+            quoted();
+            token(":");
+            return quoted();
+        }
+
+        /** Single-quoted texts and the variables assigned so far, joined by {@code .}. */
+        private String path(Map<String, String> variables) throws IOException {
+            StringBuilder value = new StringBuilder();
+            while (true) {
+                trivia();
+                if (at("'")) {
+                    value.append(quoted());
+                } else if (at("$")) {
+                    int start = pos;
+                    String variable = identifier();
+                    if (!variables.containsKey(variable)) {
+                        pos = start;
+                        throw fail("a variable outside the recorded shape " + quote(peek()));
+                    }
+                    value.append(variables.get(variable));
+                } else {
+                    throw fail("unsupported PHP " + quote(peek()));
+                }
+                trivia();
+                if (!at(".")) {
+                    return value.toString();
+                }
+                pos++;
+            }
+        }
+
+        /** A file of the theme a style names: a plain relative path, not PHP, among the converted files if known. */
+        private String themeFile(String file, Declaration declaration) throws IOException {
+            boolean plain = !file.isEmpty() && !file.endsWith(".php") && !file.startsWith("qute/");
+            for (String segment : file.split("/", -1)) {
+                plain &= !segment.isEmpty() && !segment.equals(".") && !segment.equals("..");
+            }
+            for (int i = 0; i < file.length(); i++) {
+                char c = file.charAt(i);
+                plain &= (c >= 'a' && c <= 'z')
+                        || (c >= 'A' && c <= 'Z')
+                        || (c >= '0' && c <= '9')
+                        || "-._/".indexOf(c) >= 0;
+            }
+            if (!plain || (declaration.themeFiles != null && !declaration.themeFiles.contains(file))) {
+                throw fail("a style file that is not a file of the converted theme " + quote(file));
+            }
+            return file;
+        }
+
+        /**
+         * {@code array( 'key' => <text>, ... )} with every key of {@code required} and others only from
+         * {@code optional}, each once.
+         */
+        private Map<String, Object> options(Set<String> required, Set<String> optional) throws IOException {
+            word("array");
+            token("(");
+            Map<String, Object> options = new LinkedHashMap<>();
+            while (true) {
+                trivia();
+                if (at(")")) {
+                    pos++;
+                    break;
+                }
+                int at = pos;
+                String key = quoted();
+                if (!(required.contains(key) || optional.contains(key)) || options.containsKey(key)) {
+                    pos = at;
+                    throw fail("an option outside the recorded shape, or given twice " + quote(key));
+                }
+                token("=>");
+                options.put(key, text());
+                trivia();
+                if (at(",")) {
+                    pos++;
+                } else if (!at(")")) {
+                    throw fail("unsupported PHP " + quote(peek()));
+                }
+            }
+            for (String key : required) {
+                if (!options.containsKey(key)) {
+                    throw fail("an option of the recorded shape is missing: " + quote(key));
+                }
+            }
+            return options;
+        }
+
+        /** A single-quoted text, or {@code __} or {@code _x} of literals (English). */
+        private String text() throws IOException {
+            trivia();
+            if (at("'")) {
+                return quoted();
+            }
+            if (atWord("__") || atWord("_x")) {
+                boolean context = atWord("_x");
+                word(context ? "_x" : "__");
+                token("(");
+                String text = translated(context);
+                token(")");
+                return text;
+            }
+            throw fail("unsupported PHP " + quote(peek()));
         }
 
         /** See {@link CoreAssetExtraction#evaluatePattern}. */
@@ -1784,7 +2314,7 @@ public final class CoreAssetExtraction {
 
     // ---- JSON -----------------------------------------------------------------------------------------------------
 
-    /** Writes maps, lists, strings and null as JSON, two spaces per level, with a final newline. */
+    /** Writes maps, lists, strings, integers, booleans and null as JSON, two spaces per level, with a final newline. */
     static final class Json {
 
         private Json() {}
@@ -1800,6 +2330,8 @@ public final class CoreAssetExtraction {
                 out.append("null");
             } else if (value instanceof String text) {
                 string(out, text);
+            } else if (value instanceof Integer || value instanceof Boolean) {
+                out.append(value);
             } else if (value instanceof Map<?, ?> map) {
                 if (map.isEmpty()) {
                     out.append("{}");

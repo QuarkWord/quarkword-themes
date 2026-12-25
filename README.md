@@ -73,8 +73,10 @@ The same build also converts the release's default block theme, `wp-content/them
 extractor's `--default-theme` mode: its style sheets, `theme.json`, screenshot, templates, template parts, style
 variations and assets are copied unchanged, and each pattern file becomes a markup file (its header comment kept as a
 comment, then the markup it prints, evaluated by the closed pattern evaluator, with the theme's URL as the token
-`{theme:templateUri}`). The theme's notices, build files and `functions.php` are left out, and any file or construct
-outside that shape stops the build. The conversion writes nothing unless every converted file's SHA-256 equals its
+`{theme:templateUri}`). Its `functions.php` is read as data, never run, into the theme declaration
+`quarkword-theme.json` (post formats, editor style sheet, the theme's style sheet, block style, pattern categories and
+the post format binding source); the theme's notices and build files are left out, and any file or construct outside
+that shape stops the build. The conversion writes nothing unless every converted file's SHA-256 equals its
 line of `wp-core-assets/wp-default-theme-7.1.3.sha256`, a byte-identical copy of the QuarkWord repository's
 `testing/wp-default-theme` sums. Its output stays under `wp-core-assets/target/default-theme/` and is not packaged;
 QuarkWord's tests use the same conversion, built there into a test-only jar.
