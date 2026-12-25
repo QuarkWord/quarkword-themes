@@ -58,6 +58,20 @@ class JarContentsTest {
                         "data/core-pattern-categories.json");
     }
 
+    @Test
+    void holdsTheCoreThemeJsonAndItsTranslatablePaths() throws IOException {
+        Map<String, String> expected = ExpectedSums.read();
+        List<String> index = ExpectedSums.indexLines(resource(ExpectedSums.ROOT + ExpectedSums.INDEX));
+
+        for (String path : List.of("wp-includes/theme.json", "wp-includes/theme-i18n.json")) {
+            assertThat(index).as(path).contains(path);
+            assertThat(expected).as(path).containsKey(path);
+            assertThat(ExpectedSums.sha256(resource(ExpectedSums.ROOT + path)))
+                    .as(path)
+                    .isEqualTo(expected.get(path));
+        }
+    }
+
     private static byte[] resource(String name) throws IOException {
         try (InputStream in = JarContentsTest.class.getClassLoader().getResourceAsStream(name)) {
             assertThat(in).as("class-path resource %s", name).isNotNull();

@@ -26,10 +26,13 @@ A jar of WordPress 7.1.3's core block data, extracted at build time from the SHA
   `core-block-patterns` (eleven), in its order: name, title, block types, categories and markup, in English;
 - `data/core-pattern-categories.json`: the core pattern categories (21), in WordPress's order, with their labels and
   descriptions, in English;
+- `wp-includes/theme.json` and `wp-includes/theme-i18n.json`: WordPress's core theme.json defaults and their
+  translatable paths, unchanged;
 - `index.txt`: every other file of the tree, one path per line, sorted.
 
 The files under `wp-includes/` sit at the paths WordPress gives them, so the tree can later serve `/wp-includes/**`
-as it is. Later releases add the core blocks' CSS, `theme.json` and their script modules.
+as it is. The jar holds WordPress's core `theme.json` and `theme-i18n.json`; later releases add the core blocks' CSS
+and their script modules.
 
 ### Using it
 

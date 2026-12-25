@@ -61,6 +61,8 @@ import java.util.zip.ZipInputStream;
  *       file's array ({@code title}, {@code blockTypes}, {@code categories}, {@code content}) in English;
  *   <li>{@code data/core-pattern-categories.json}: the core pattern categories in registration order: {@code name},
  *       {@code label}, {@code description}, in English;
+ *   <li>{@code wp-includes/theme.json} and {@code wp-includes/theme-i18n.json}: WordPress's core theme.json defaults
+ *       and their translatable paths, unchanged;
  *   <li>{@code index.txt}: every other output path, one per line, sorted. It is written last and is not in the sums
  *       file.
  * </ul>
@@ -77,7 +79,9 @@ import java.util.zip.ZipInputStream;
  * {@code core} and registers it as {@code core/<name>}, then the category registrations, each with an {@code _x}
  * label and an {@code __} description); the rest of that file is never read. Each listed pattern file is evaluated by
  * {@link #evaluatePattern}, a closed evaluator. Anything else stops the extraction with the file and the offset.
- * Nothing is written unless every sum matches; the tree is built beside its final place and moved there whole.
+ * The extraction also stops when the archive holds no core {@code theme.json} or {@code theme-i18n.json} directly
+ * under {@code wordpress/wp-includes/}. Nothing is written unless every sum matches; the tree is built beside its
+ * final place and moved there whole.
  *
  * <p>The release's default theme is converted on its own ({@link #convertDefaultTheme}): its files are copied under
  * {@value #DEFAULT_THEME_ROOT} of the output directory, its pattern files become QuarkWord pattern files
@@ -115,6 +119,9 @@ public final class CoreAssetExtraction {
     static final String SOCIAL_ARRAY = "$services_data = array(";
     static final String SOCIAL_FILTER = "block_core_social_link_get_services";
     static final String PLAYLIST_ANCHOR = "function wp_underscore_playlist_templates() {";
+
+    /** The core theme.json files, directly under {@code wp-includes/}, copied unchanged to the same place. */
+    static final List<String> CORE_THEME_FILES = List.of("theme.json", "theme-i18n.json");
 
     static final String PATTERNS = "block-patterns.php";
     static final String PATTERN_FOLDER = "block-patterns/";
@@ -590,6 +597,7 @@ public final class CoreAssetExtraction {
                 || relative.equals(SOCIAL)
                 || relative.equals(MEDIA)
                 || relative.equals(PATTERNS)
+                || CORE_THEME_FILES.contains(relative)
                 || patternFile(relative);
     }
 
@@ -642,6 +650,13 @@ public final class CoreAssetExtraction {
         }
         if (blocks.isEmpty()) {
             throw new IOException("the archive holds no " + SOURCE + "blocks/<name>/block.json");
+        }
+        for (String file : CORE_THEME_FILES) {
+            byte[] bytes = sources.get(file);
+            if (bytes == null) {
+                throw new IOException("the archive holds no " + SOURCE + file);
+            }
+            outputs.put("wp-includes/" + file, bytes);
         }
         outputs.put("data/icons.json", utf8(Json.write(Php.iconManifest(SOURCE + MANIFEST, text(sources, MANIFEST)))));
         outputs.put(
